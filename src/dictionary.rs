@@ -1,9 +1,60 @@
-use crate::data::Word;
+use crate::{
+    conjugation,
+    data::{InflectionMatch, Word},
+    reference,
+};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use std::{sync::mpsc, thread, time::Duration};
 use unicode_normalization::UnicodeNormalization;
 use wana_kana::ConvertJapanese;
+
+// Jisho supplies human-readable JMdict part-of-speech labels.
+pub(crate) fn pos_tag(label: &str) -> String {
+    let label = label.to_ascii_lowercase().replace('\'', "");
+    let tag = match label.as_str() {
+        "ichidan verb" => "v1",
+        "ichidan verb - kureru special class" => "v1-s",
+        "godan verb - iku/yuku special class" => "v5k-s",
+        "godan verb - -aru special class" | "godan verb - aru special class" => "v5aru",
+        "godan verb with ru ending (irregular verb)" => "v5r-i",
+        "godan verb with u ending (special class)" => "v5u-s",
+        "godan verb - uru old class verb (old form of eru)" => "v5uru",
+        "suru verb - included" => "vs-i",
+        "suru verb - special class" => "vs-s",
+        "suru verb" | "noun or participle which takes the aux. verb suru" => "vs",
+        "su verb - precursor to the modern suru" => "vs-c",
+        "kuru verb - special class" | "kuru verb" => "vk",
+        "ichidan verb - zuru verb (alternative form of -jiru verbs)" => "vz",
+        "i-adjective" | "adjective (keiyoushi)" => "adj-i",
+        "i-adjective (yoi/ii class)" | "adjective (keiyoushi) - yoi/ii class" => "adj-ix",
+        "na-adjective" | "adjectival nouns or quasi-adjectives (keiyodoshi)" => "adj-na",
+        "expression" | "expressions (phrases, clauses, etc.)" => "exp",
+        "transitive" | "transitive verb" => "vt",
+        "intransitive" | "intransitive verb" => "vi",
+        "irregular nu verb" => "vn",
+        "irregular ru verb, plain form ends with -ri" => "vr",
+        "nidan verb with u ending (archaic)" => "v2a-s",
+        "nidan verb (lower class) with u ending and we conjugation (archaic)" => "v2w-s",
+        label if label.starts_with("yodan verb with ") => "v4",
+        label if label.starts_with("nidan verb (upper class)") => "v2-k",
+        label if label.starts_with("nidan verb (lower class)") => "v2-s",
+        _ => {
+            if let Some(ending) = label
+                .strip_prefix("godan verb with ")
+                .and_then(|s| s.strip_suffix(" ending"))
+                && matches!(
+                    ending,
+                    "u" | "ku" | "gu" | "su" | "tsu" | "nu" | "bu" | "mu" | "ru"
+                )
+            {
+                return format!("v5{}", ending.chars().next().unwrap());
+            }
+            return label;
+        }
+    };
+    tag.to_owned()
+}
 
 pub(crate) fn normalize(text: &str) -> String {
     text.nfkc()
@@ -116,6 +167,20 @@ fn parse(response: Response, query: &str) -> Vec<Word> {
                 .first()
                 .cloned()
                 .unwrap_or_default();
+            let pos = entry
+                .senses
+                .iter()
+                .flat_map(|s| &s.parts_of_speech)
+                .map(|label| {
+                    if label.eq_ignore_ascii_case("Suru verb")
+                        && normalize(&reading).ends_with("する")
+                    {
+                        "vs-i".to_owned()
+                    } else {
+                        pos_tag(label)
+                    }
+                })
+                .collect();
             let meanings: Vec<_> = entry
                 .senses
                 .into_iter()
@@ -126,6 +191,7 @@ fn parse(response: Response, query: &str) -> Vec<Word> {
                 term,
                 reading,
                 kind,
+                pos,
                 meanings,
                 common: entry.is_common,
                 inflection: None,
@@ -155,6 +221,86 @@ fn lookup(query: &str) -> Result<Vec<Word>, ureq::Error> {
     Ok(parse(response, query))
 }
 
+fn verify_online(word: &mut Word, candidates: &conjugation::Candidates, surface: &str) {
+    if exact_match(word, surface) {
+        return;
+    }
+    let mut analyses = Vec::new();
+    for base in [normalize(&word.term), normalize(&word.reading)] {
+        for analysis in candidates.analyses(&base, word.classes(&base), word.transitive(), surface)
+        {
+            if !analyses.contains(&analysis) {
+                analyses.push(analysis);
+            }
+        }
+    }
+    if !analyses.is_empty() {
+        word.inflection = Some(InflectionMatch {
+            surface: surface.to_owned(),
+            analyses,
+        });
+    }
+}
+
+fn online_deinflection(
+    words: &mut Vec<Word>,
+    query: &str,
+    lookup_base: impl Fn(&str) -> Result<Vec<Word>, ureq::Error> + Sync,
+) {
+    let surface = inflection_surface(query);
+    if !(2..=90).contains(&surface.chars().count())
+        || surface.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return;
+    }
+    let candidates = conjugation::candidates(&surface);
+    for word in words.iter_mut() {
+        verify_online(word, &candidates, &surface);
+    }
+    // Reuse base forms already returned by Jisho, and resolve the remaining
+    // candidates against exact online entries.
+    let mut bases: Vec<_> = candidates
+        .lookup_terms()
+        .filter(|base| {
+            !words
+                .iter()
+                .any(|word| verified_match(word, &surface) && exact_match(word, base))
+        })
+        .collect();
+    bases.sort_by_key(|base| (!candidates.by_base.contains_key(*base), *base));
+    for batch in bases.chunks(4) {
+        let results = thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|base| scope.spawn(|| lookup_base(base)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        });
+        let mut succeeded = false;
+        for (base, result) in batch.iter().zip(results) {
+            let Some(Ok(entries)) = result else { continue };
+            succeeded = true;
+            for mut word in entries.into_iter().filter(|word| exact_match(word, base)) {
+                verify_online(&mut word, &candidates, &surface);
+                if !verified_match(&word, &surface) {
+                    continue;
+                }
+                if let Some(existing) = words.iter_mut().find(|w| w.same(&word)) {
+                    existing.merge_inflection(&word);
+                } else {
+                    words.push(word);
+                }
+            }
+        }
+        if !succeeded {
+            break;
+        }
+    }
+}
+
 pub type Pending = mpsc::Receiver<Result<(Vec<Word>, bool), String>>;
 
 pub fn search(query: String, ctx: egui::Context) -> Pending {
@@ -169,6 +315,9 @@ pub fn search(query: String, ctx: egui::Context) -> Pending {
         }
         let result = match lookup(&query) {
             Ok(mut words) => {
+                if !reference::available() {
+                    online_deinflection(&mut words, &query, lookup);
+                }
                 for word in local {
                     if let Some(existing) = words.iter_mut().find(|w| w.same(&word)) {
                         existing.merge_inflection(&word);
@@ -197,6 +346,40 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, "もしもし");
     }
+
+    #[test]
+    fn online_candidate_lookup_checks_spelling_and_all_grammar_labels() {
+        let response = r#"{"data":[{"japanese":[{"word":"食べる","reading":"たべる"}],"senses":[{"parts_of_speech":["Expression"],"english_definitions":["eat"]},{"parts_of_speech":["Ichidan verb","Transitive verb"],"english_definitions":["to eat"]}]},{"japanese":[{"word":"食べる物","reading":"たべるもの"}],"senses":[{"parts_of_speech":["Ichidan verb"],"english_definitions":["unrelated"]}]}]}"#;
+        let mut words = Vec::new();
+        online_deinflection(&mut words, "食べました", |base| {
+            Ok(if base == "食べる" {
+                parse(serde_json::from_str(response).unwrap(), base)
+            } else {
+                Vec::new()
+            })
+        });
+        assert_eq!(words.len(), 1);
+        assert!(verified_match(&words[0], "食べました"));
+        assert!(words[0].transitive());
+        let restored: Word =
+            serde_json::from_str(&serde_json::to_string(&words[0]).unwrap()).unwrap();
+        assert_eq!(restored, words[0]);
+        let details = reference::Details::new(restored);
+        assert!(!details.conjugation.is_empty());
+        if !reference::available() {
+            assert!(details.kanji.is_empty());
+            assert_eq!(details.entry.senses[0].meaning, "eat");
+            assert!(reference::local_matches("食べる").is_empty());
+            assert!(reference::deinflected_matches("食べました").is_empty());
+        }
+        for (label, expected) in [
+            ("Godan verb with 'tsu' ending", "v5t"),
+            ("Godan verb with ru ending", "v5r"),
+            ("Godan verb - Iku/Yuku special class", "v5k-s"),
+        ] {
+            assert_eq!(pos_tag(label), expected);
+        }
+    }
     #[test]
     #[ignore = "requires Jisho network access"]
     fn live() {
@@ -205,6 +388,13 @@ mod tests {
             words
                 .iter()
                 .any(|w| w.term == "猫" && w.meanings[0].contains("cat"))
+        );
+        let mut inflected = lookup("食べました").unwrap();
+        online_deinflection(&mut inflected, "食べました", lookup);
+        assert!(
+            inflected
+                .iter()
+                .any(|word| word.term == "食べる" && verified_match(word, "食べました"))
         );
     }
 }

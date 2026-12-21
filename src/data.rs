@@ -19,6 +19,8 @@ pub struct Word {
     pub term: String,
     pub reading: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pos: Vec<String>,
     pub meanings: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jlpt: String,
@@ -29,6 +31,30 @@ pub struct Word {
 }
 
 impl Word {
+    pub fn classes(&self, spelling: &str) -> u64 {
+        let spelling = crate::dictionary::normalize(spelling);
+        let tags = if self.pos.is_empty() {
+            std::slice::from_ref(&self.kind)
+        } else {
+            &self.pos
+        };
+        tags.iter().fold(0, |classes, tag| {
+            let tag = crate::dictionary::pos_tag(tag);
+            classes
+                | crate::conjugation::Class::from_tag(&tag, &spelling)
+                    .map_or(0, crate::conjugation::Class::bit)
+                | crate::conjugation::advanced::class_from_tag(&tag, &spelling)
+                    .map_or(0, crate::conjugation::Class::bit)
+        })
+    }
+
+    pub fn transitive(&self) -> bool {
+        self.pos
+            .iter()
+            .chain(std::iter::once(&self.kind))
+            .any(|tag| crate::dictionary::pos_tag(tag) == "vt")
+    }
+
     pub fn same(&self, other: &Word) -> bool {
         self.term == other.term && self.reading == other.reading
     }
@@ -86,6 +112,7 @@ impl Word {
             term: term.into(),
             reading: reading.into(),
             kind: kind.into(),
+            pos: Vec::new(),
             meanings: vec![meaning.into()],
             jlpt: String::new(),
             common: false,

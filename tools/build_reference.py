@@ -1,7 +1,7 @@
 """Build the local reference from jmdict-simplified JSON release archives.
 
 Run at the repository root with the two ZIPs described in assets/SOURCES.md.
-The application only needs the generated reference.bin.
+The generated reference.bin is an optional runtime dictionary file.
 """
 from collections import defaultdict
 from pathlib import Path

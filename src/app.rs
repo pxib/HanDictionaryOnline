@@ -220,7 +220,14 @@ impl App {
                 }
                 .into()
             }
-            Err(_) => self.source = "Jisho unavailable  ·  Local results".into(),
+            Err(_) => {
+                self.source = if self.results.is_empty() {
+                    "Jisho unavailable"
+                } else {
+                    "Jisho unavailable  ·  Local results"
+                }
+                .into();
+            }
         }
     }
     pub fn ui(&mut self, ui: &mut Ui) {

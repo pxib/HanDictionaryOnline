@@ -266,6 +266,7 @@ impl App {
                         if let Some(n) = editing {
                             if words[*n].same(&word) {
                                 word.kind = words[*n].kind.clone();
+                                word.pos = words[*n].pos.clone();
                                 word.common = words[*n].common;
                                 word.jlpt = words[*n].jlpt.clone();
                                 word.meanings.extend_from_slice(&words[*n].meanings[1..]);

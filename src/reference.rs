@@ -4,10 +4,71 @@ use crate::data::{self, InflectionMatch, Word};
 use crate::dictionary::normalize;
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{collections::HashMap, io::Read, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    sync::{LazyLock, Mutex},
+};
 use wana_kana::ConvertJapanese;
 
-const INDEX: &[u8] = include_bytes!("../assets/reference.bin");
+const BUCKETS: usize = 1024;
+const HEADER_SIZE: usize = 4 * (BUCKETS + 1);
+
+struct Index {
+    file: Mutex<File>,
+    offsets: [u32; BUCKETS + 1],
+}
+
+impl Index {
+    fn open(path: &Path) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let length = file.metadata().ok()?.len();
+        let mut header = [0; HEADER_SIZE];
+        file.read_exact(&mut header).ok()?;
+        let mut offsets = [0; BUCKETS + 1];
+        for (offset, bytes) in offsets.iter_mut().zip(header.as_chunks::<4>().0) {
+            *offset = u32::from_le_bytes(*bytes);
+        }
+        if offsets[0] as usize != HEADER_SIZE
+            || u64::from(offsets[BUCKETS]) != length
+            || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        Some(Self {
+            file: Mutex::new(file),
+            offsets,
+        })
+    }
+
+    fn bucket(&self, bucket: usize) -> Option<String> {
+        let mut file = self.file.lock().ok()?;
+        let start = self.offsets[bucket];
+        let end = self.offsets[bucket + 1];
+        file.seek(SeekFrom::Start(u64::from(start))).ok()?;
+        let mut raw = String::new();
+        ZlibDecoder::new((&mut *file).take(u64::from(end - start)))
+            .read_to_string(&mut raw)
+            .ok()?;
+        Some(raw)
+    }
+}
+
+static INDEX: LazyLock<Option<Index>> = LazyLock::new(|| {
+    let executable = std::env::current_exe().ok();
+    let directory = executable.as_deref().and_then(Path::parent);
+    directory
+        .and_then(|dir| Index::open(&dir.join("reference.bin")))
+        .or_else(|| directory.and_then(|dir| Index::open(&dir.join("assets/reference.bin"))))
+        .or_else(|| Index::open(Path::new("reference.bin")))
+        .or_else(|| Index::open(Path::new("assets/reference.bin")))
+});
+
+pub fn available() -> bool {
+    INDEX.is_some()
+}
 static TAGS: LazyLock<HashMap<String, String>> =
     LazyLock::new(|| records(":pos").pop().unwrap_or_default());
 
@@ -17,14 +78,10 @@ fn records<T: DeserializeOwned>(key: &str) -> Vec<T> {
         .enumerate()
         .map(|(i, b)| (i + 1) * b as usize)
         .sum::<usize>()
-        % 1024;
-    let offset =
-        |i: usize| u32::from_le_bytes(INDEX[4 * i..4 * i + 4].try_into().unwrap()) as usize;
-    let mut raw = String::new();
-    let mut compressed = ZlibDecoder::new(&INDEX[offset(bucket)..offset(bucket + 1)]);
-    compressed
-        .read_to_string(&mut raw)
-        .expect("embedded reference bucket");
+        % BUCKETS;
+    let Some(raw) = INDEX.as_ref().and_then(|index| index.bucket(bucket)) else {
+        return Vec::new();
+    };
     raw.lines()
         .filter_map(|line| line.strip_prefix(key)?.strip_prefix('\t'))
         .filter_map(|value| serde_json::from_str(value).ok())
@@ -105,6 +162,11 @@ impl Entry {
             kind: self.senses.first()?.kind(),
             meanings: self.senses.iter().map(|s| s.meaning.clone()).collect(),
             common: self.common,
+            pos: self
+                .senses
+                .iter()
+                .flat_map(|s| s.pos.iter().cloned())
+                .collect(),
             jlpt: String::new(),
             inflection: None,
         })
@@ -159,7 +221,7 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
             .join(" ");
     }
     let count = term.chars().count();
-    if !(3..=24).contains(&count) || !term.chars().all(|c| c.is_japanese()) {
+    if !available() || !(3..=24).contains(&count) || !term.chars().all(|c| c.is_japanese()) {
         return reading.to_romaji();
     }
     let mut segmenter = RomajiSegmenter::default();
@@ -452,7 +514,7 @@ fn romaji_preserves_lexical_words_and_mixed_expressions() {
 }
 
 pub fn local_matches(q: &str) -> Vec<Word> {
-    if q.is_empty() || q.chars().count() > 90 || q.starts_with(['@', ':']) {
+    if !available() || q.is_empty() || q.chars().count() > 90 || q.starts_with(['@', ':']) {
         return vec![];
     }
     let mut out = Vec::new();
@@ -489,6 +551,9 @@ pub fn local_matches(q: &str) -> Vec<Word> {
 
 /// Resolve inflected queries against the attested dictionary classes.
 pub fn deinflected_matches(query: &str) -> Vec<Word> {
+    if !available() {
+        return Vec::new();
+    }
     let query = crate::dictionary::inflection_surface(query);
     if query.chars().count() < 2
         || query.chars().count() > 90
@@ -595,8 +660,14 @@ pub struct Details {
 }
 impl Details {
     pub fn new(word: Word) -> Self {
-        let mut entry = find(&word.term, &word.reading, &word.meanings[0]).unwrap_or_default();
-        if entry.senses.is_empty() {
+        let mut entry = find(
+            &word.term,
+            &word.reading,
+            word.meanings.first().map_or("", String::as_str),
+        )
+        .unwrap_or_default();
+        let has_reference_senses = !entry.senses.is_empty();
+        if !has_reference_senses {
             entry.senses = word
                 .meanings
                 .iter()
@@ -606,8 +677,10 @@ impl Details {
                 })
                 .collect();
         }
-        if let Some((_, ja, en)) = data::featured().into_iter().find(|(w, _, _)| w.same(&word)) {
-            entry.senses[0]
+        if let Some((_, ja, en)) = data::featured().into_iter().find(|(w, _, _)| w.same(&word))
+            && let Some(sense) = entry.senses.first_mut()
+        {
+            sense
                 .examples
                 .insert(0, [ja.into(), en.into(), String::new()]);
         }
@@ -622,9 +695,21 @@ impl Details {
                 kanji.push((c, k));
             }
         }
-        let classes = entry.classes(&word.term);
+        let classes_for = |spelling: &str| {
+            if has_reference_senses {
+                entry.classes(spelling)
+            } else {
+                word.classes(spelling)
+            }
+        };
+        let classes = classes_for(&word.term);
+        let transitive = if has_reference_senses {
+            entry.transitive()
+        } else {
+            word.transitive()
+        };
         let conjugation = conjugation::forms(&word.term, classes);
-        let advanced_conjugation = advanced::forms(&word.term, classes, entry.transitive());
+        let advanced_conjugation = advanced::forms(&word.term, classes, transitive);
         let reading = if word.reading.is_empty() {
             entry
                 .forms
@@ -637,10 +722,10 @@ impl Details {
         let reading_classes = if reading == word.term || reading.is_empty() {
             0
         } else {
-            classes & entry.classes(reading)
+            classes & classes_for(reading)
         };
         let conjugation_readings = conjugation::forms(reading, reading_classes);
-        let advanced_readings = advanced::forms(reading, reading_classes, entry.transitive());
+        let advanced_readings = advanced::forms(reading, reading_classes, transitive);
         Self {
             word,
             entry,

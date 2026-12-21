@@ -2,6 +2,8 @@
 
 A Japanese → English desktop dictionary and offline vocabulary trainer built in Rust. The Windows executable is **Kotoba.exe**. It embeds the artwork and starter vocabulary. Japanese text uses installed fonts such as Meiryo and Yu Mincho.
 
+The local dictionary is optional. For offline dictionary searches and supplementary word-page details, place `assets/reference.bin` beside `Kotoba.exe` as `reference.bin`. Kotoba detects it automatically on launch. When run from the project directory, it also detects `reference.bin` or `assets/reference.bin` in that directory. Without the file, Jisho searches, online deconjugation, saved vocabulary, history and quizzes remain available. Restart Kotoba after adding or replacing the file.
+
 ![Kotoba dictionary screen](assets/preview.png)
 
 ## First session
@@ -32,7 +34,7 @@ Examples, usage notes and conjugations depend on the entry. Select **View conjug
 
 - Submitted searches go to [Jisho](https://jisho.org) over HTTPS in a background thread. A lookup shows the first page of results with each entry's matching or first written form, reading and English senses. When a deconjugation is verified, recovered entries and exact headword matches appear first, with other results available under a collapsed **Other results** section. Availability depends on this third-party service.
 - Saved lists, quiz totals and up to 30 successful searches are stored locally in `%LOCALAPPDATA%\Kotoba\data\library.json` on Windows. Use **ⓘ → Copy library location** for the exact path. Close the app before restoring a backup. The file is ordinary JSON.
-- **History** opens cached results without a network request. Clearing history removes these cached results and keeps saved lists. Offline searches cover exact Japanese spellings and readings, inflected forms such as 食べました, including romaji converted to hiragana, plus partial matches in saved, cached and starter vocabulary. Broad English searches still need Jisho.
+- **History** opens cached results without a network request. Clearing history removes these cached results and keeps saved lists. Partial matches in saved, cached and starter vocabulary work offline. With `reference.bin`, offline searches also cover exact Japanese spellings and readings, inflected forms such as 食べました, and romaji converted to hiragana. Without the file, Kotoba verifies deconjugation candidates using Jisho's grammatical labels and generates conjugations from available part-of-speech information. Additional dictionary examples, alternative spellings, lexical romaji spacing and kanji details require the reference file. Broad English searches need Jisho.
 - When loading fails, the app protects the existing file by disabling writes and displays a warning. Back up the file before repairing it.
 
 ## Build and test
@@ -45,13 +47,13 @@ cargo test --release --locked
 cargo clippy --release --locked --all-targets --no-deps -- -D warnings
 ```
 
-The optional live test sends a lookup for 猫 to Jisho.
+The optional live test sends lookups for 猫, 食べました and deconjugation candidates to Jisho.
 
 ```powershell
 cargo test --release --locked dictionary::tests::live -- --ignored
 ```
 
-The build produces `target/release/kotoba.exe`. The copy at the project root is provided for convenience. The UI uses egui and egui-winit. The hdrshot-egui-backend software rasterizer converts egui meshes into CPU pixels and softbuffer presents them in a winit window. The application does not initialize a GPU rendering API.
+The build produces `target/release/kotoba.exe` without the reference data. The copy at the project root is provided for convenience. The full test suite uses `assets/reference.bin` for dictionary-dependent tests. The UI uses egui and egui-winit. The hdrshot-egui-backend software rasterizer converts egui meshes into CPU pixels and softbuffer presents them in a winit window. The application does not initialize a GPU rendering API.
 
 ## Sources
 

@@ -243,6 +243,15 @@ impl App {
         let mut main = ui.new_child(col(start, main_width));
         main.set_width(main_width);
         heading(&mut main, Icon::Book, "Meanings & examples");
+        if !crate::reference::available() {
+            para(
+                &mut main,
+                "Add reference.bin for additional examples, spellings and kanji details.",
+                font(15.),
+                MUTED,
+            );
+            main.add_space(8.);
+        }
         let meanings = &d.entry.senses;
         let extra = word
             .meanings
