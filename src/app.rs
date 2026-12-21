@@ -12,6 +12,7 @@ mod study;
 #[cfg(test)]
 mod tests;
 use crate::{
+    audio,
     data::{self, Library, List, Word},
     dictionary,
     quiz::Quiz,
@@ -54,6 +55,7 @@ pub struct App {
     query: String,
     searched: String,
     pending: Option<dictionary::Pending>,
+    pronunciation: Option<audio::Pending>,
     results: Vec<Word>,
     other_results_open: bool,
     source: String,
@@ -95,6 +97,7 @@ impl App {
             query: String::new(),
             searched: String::new(),
             pending: None,
+            pronunciation: None,
             results: Vec::new(),
             other_results_open: false,
             source: String::new(),
@@ -232,6 +235,21 @@ impl App {
     }
     pub fn ui(&mut self, ui: &mut Ui) {
         self.poll();
+        if let Some(pending) = &self.pronunciation {
+            match pending.result.try_recv() {
+                Ok(result) => {
+                    self.pronunciation = None;
+                    if let Err(message) = result {
+                        self.notify(message);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pronunciation = None;
+                    self.notify("Pronunciation unavailable");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let ctx = ui.ctx().clone();
         set_show_romaji(&ctx, self.library.show_romaji);
         let screen = ui.max_rect();

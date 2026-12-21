@@ -28,6 +28,8 @@ Click a dictionary result, the featured Japanese word, a saved word, or a quiz w
 
 Each page shows the available meanings and readings. Try **食べる** for examples and verb forms, or **木漏れ日** for alternative spellings and a multi-kanji breakdown. Select an individual kanji to see readings, stroke count, radical and other words using that character. A dot in a kun reading marks the kana following the kanji. Select another spelling or a related word to open its page.
 
+Select **Pronunciation** to play a recording on Windows. Kotoba looks up the exact spelling and reading on Jisho's search page and plays its MP3 when available. The first lookup displays **Loading…** until the audio is ready. Successfully played recordings are cached in the `audio-cache` folder next to `library.json`, so they can be replayed offline. If a recording is unavailable, Kotoba speaks the entry's reading using an installed Japanese Windows text-to-speech voice. Text-to-speech works offline and requires the entry to have a reading.
+
 Examples, usage notes and conjugations depend on the entry. Select **View conjugations** to open a scrollable, resizable dialog with basic verb and adjective forms, readings, search, and dropdown filters for the language variety (All, Modern, Kansai, Classical or Regional Japanese) and conjugation category. Close it with the close button or Esc. JLPT labels appear when provided by Jisho. Opening a page doesn't send your vocabulary to any service. Your own definitions stay in your lists and continue to be used for quizzes.
 
 ## Data and network

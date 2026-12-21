@@ -119,6 +119,38 @@ impl App {
             ui.ctx().request_repaint();
             return true;
         }
+        let audio_label = match &self.pronunciation {
+            Some(pending) if pending.is_playing() => "Playing…",
+            Some(_) => "Loading…",
+            None => "Pronunciation",
+        };
+        if button(
+            ui,
+            rect(top.right_center() - vec2(443., 19.), 171., 38.),
+            audio_label,
+            Some(Icon::Speaker),
+            Outline,
+        ) && self.pronunciation.is_none()
+        {
+            let reading = if word.reading.is_empty() {
+                state
+                    .details
+                    .entry
+                    .forms
+                    .iter()
+                    .find(|pair| pair[0] == word.term)
+                    .map_or("", |pair| pair[1].as_str())
+            } else {
+                &word.reading
+            };
+            self.pronunciation = Some(audio::play(
+                self.path.with_file_name("audio-cache"),
+                word.term.clone(),
+                reading.to_owned(),
+                ui.ctx().clone(),
+            ));
+            ui.ctx().request_repaint();
+        }
         if button(
             ui,
             rect(top.right_center() - vec2(267., 19.), 130., 38.),

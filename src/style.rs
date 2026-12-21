@@ -453,6 +453,7 @@ pub enum Icon {
     Trash,
     Pen,
     Copy,
+    Speaker,
     Settings,
 }
 pub fn icon(ui: &Ui, icon: Icon, pos: Pos2, size: f32, c: Color32) {
@@ -470,6 +471,19 @@ pub fn icon(ui: &Ui, icon: Icon, pos: Pos2, size: f32, c: Color32) {
         p.circle_stroke(point(x, y), r * factor, stroke);
     };
     match icon {
+        Icon::Speaker => {
+            path(&[
+                (3., 9.),
+                (7., 9.),
+                (12., 4.),
+                (12., 20.),
+                (7., 15.),
+                (3., 15.),
+                (3., 9.),
+            ]);
+            path(&[(16., 8.), (18., 10.), (18., 14.), (16., 16.)]);
+            path(&[(19., 4.), (22., 8.), (23., 12.), (22., 16.), (19., 20.)]);
+        }
         Icon::Book => {
             path(&[
                 (12., 6.),
