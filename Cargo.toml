@@ -1,0 +1,26 @@
+[package]
+name = "kotoba"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+egui = "0.37"
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "x11", "wayland"] }
+winit = "0.30"
+softbuffer = "0.4"
+egui_software_backend = { package = "hdrshot-egui-backend", version = "0.2" }
+bytemuck = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+percent-encoding = "2"
+wana_kana = "4"
+unicode-normalization = "0.1"
+rand = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+directories = "6"
+tempfile = "3"
+flate2 = "1"
+
+[profile.dev.package.hdrshot-egui-backend]
+opt-level = 3

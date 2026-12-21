@@ -1,0 +1,783 @@
+use egui::{
+    Color32, Context, Frame, Id, Key, Modal, Pos2, Rect, ScrollArea, Stroke, StrokeKind, TextEdit,
+    TextureHandle, Ui, UiBuilder, pos2, vec2,
+};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+mod details;
+mod dialogs;
+mod study;
+#[cfg(test)]
+mod tests;
+use crate::{
+    data::{self, Library, List, Word},
+    dictionary,
+    quiz::Quiz,
+    style::{ButtonStyle::*, *},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Page {
+    Dictionary,
+    Lists,
+    List(usize),
+    Quiz,
+    Settings,
+}
+#[derive(Clone)]
+enum Dialog {
+    Remove(usize, usize),
+    Save(Word),
+    Name(Option<usize>, Option<Word>),
+    Delete(usize),
+    Manual(usize, Option<usize>),
+    About,
+    History,
+    Conjugations,
+}
+
+pub struct App {
+    library: Library,
+    path: PathBuf,
+    read_error: bool,
+    error: Option<String>,
+    toast: Option<(String, Instant)>,
+    page: Page,
+    last_view: Option<Id>,
+    new_results: bool,
+    opening_conjugations: bool,
+    art: TextureHandle,
+    art_size: [u32; 2],
+    feature: usize,
+    query: String,
+    searched: String,
+    pending: Option<dictionary::Pending>,
+    results: Vec<Word>,
+    other_results_open: bool,
+    source: String,
+    dialog: Option<Dialog>,
+    fields: [String; 3],
+    quiz: Option<Quiz>,
+    filter: String,
+    trail: Vec<details::WordPage>,
+    next_detail_id: u64,
+}
+
+impl App {
+    pub fn new(ctx: &Context, path: PathBuf) -> Self {
+        let (art, art_size) = setup(ctx);
+        let loaded = Library::load(&path);
+        let error = loaded.as_ref().err().map(|_| {
+            "Could not read library.json. Changes are temporary to protect your file.".to_owned()
+        });
+        let day = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / 86400;
+        let library = loaded.unwrap_or_default();
+        set_animations(ctx, library.animations);
+        Self {
+            library,
+            last_view: None,
+            new_results: false,
+            opening_conjugations: false,
+            path,
+            read_error: error.is_some(),
+            error,
+            art,
+            art_size,
+            page: Page::Dictionary,
+            feature: day as usize % data::featured().len(),
+            toast: None,
+            query: String::new(),
+            searched: String::new(),
+            pending: None,
+            results: Vec::new(),
+            other_results_open: false,
+            source: String::new(),
+            dialog: None,
+            fields: Default::default(),
+            quiz: None,
+            filter: String::new(),
+            trail: vec![],
+            next_detail_id: 0,
+        }
+    }
+    fn save(&mut self) {
+        if !self.read_error {
+            self.error = self
+                .library
+                .save(&self.path)
+                .err()
+                .map(|e| format!("Could not save changes — {e}"));
+        }
+    }
+    fn notify(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now() + Duration::from_secs(2)));
+    }
+    fn go(&mut self, page: Page) {
+        self.trail.clear();
+        self.page = page;
+        self.filter.clear();
+    }
+    fn open(&mut self, d: Dialog) {
+        self.opening_conjugations = matches!(d, Dialog::Conjugations);
+        self.fields = Default::default();
+        if let Dialog::Name(Some(i), _) = d {
+            self.fields[0] = self.library.lists[i].name.clone();
+        }
+        if let Dialog::Manual(i, Some(n)) = d {
+            let w = &self.library.lists[i].words[n];
+            self.fields = [w.term.clone(), w.reading.clone(), w.meanings[0].clone()];
+        }
+        self.dialog = Some(d);
+    }
+    fn clear(&mut self) {
+        self.searched.clear();
+        self.query.clear();
+        self.results.clear();
+        self.other_results_open = false;
+        self.pending = None;
+    }
+    fn search(&mut self, ctx: &Context) {
+        let q = self.query.trim().to_owned();
+        if q.is_empty() {
+            self.clear();
+            return;
+        }
+        if self.pending.is_some() && self.searched == q {
+            return;
+        }
+        self.results = self.library.local(&q);
+        self.other_results_open = false;
+        self.new_results = true;
+        self.searched = q.clone();
+        if self
+            .results
+            .iter()
+            .any(|word| dictionary::verified_match(word, &dictionary::inflection_surface(&q)))
+        {
+            dictionary::prioritize_results(&mut self.results, &q);
+        }
+        self.pending = Some(dictionary::search(q, ctx.clone()));
+        self.source = "Searching Jisho…".into();
+    }
+    fn poll(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.pending else { return };
+        let result = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Disconnected".to_string()),
+            Ok(r) => r,
+        };
+        if let Ok((words, false)) = result {
+            self.new_results |= !words.is_empty();
+            for word in words {
+                if let Some(existing) = self.results.iter_mut().find(|w| w.same(&word)) {
+                    existing.merge_inflection(&word);
+                } else {
+                    self.results.push(word);
+                }
+            }
+            dictionary::prioritize_results(&mut self.results, &self.searched);
+            self.source = "Searching Jisho…  ·  Local matches".into();
+            self.poll();
+            return;
+        }
+        self.pending = None;
+        match result {
+            Ok((mut words, true)) if !words.is_empty() => {
+                let surface = dictionary::inflection_surface(&self.searched);
+                if words
+                    .iter()
+                    .any(|word| dictionary::verified_match(word, &surface))
+                {
+                    let query = dictionary::normalize(&self.searched);
+                    for word in &self.results {
+                        if (dictionary::exact_match(word, &query)
+                            || dictionary::exact_match(word, &surface))
+                            && !words.iter().any(|existing| existing.same(word))
+                        {
+                            words.push(word.clone());
+                        }
+                    }
+                }
+                dictionary::prioritize_results(&mut words, &self.searched);
+                self.results = words;
+                self.new_results = true;
+                self.source = "Jisho.org  ·  JMdict".into();
+                self.library.remember(&self.searched, &self.results);
+                self.save();
+            }
+            Ok(_) => {
+                self.source = if self.results.is_empty() {
+                    "No results on Jisho"
+                } else {
+                    "Local matches"
+                }
+                .into()
+            }
+            Err(_) => self.source = "Jisho unavailable  ·  Local results".into(),
+        }
+    }
+    pub fn ui(&mut self, ui: &mut Ui) {
+        self.poll();
+        let ctx = ui.ctx().clone();
+        set_show_romaji(&ctx, self.library.show_romaji);
+        let screen = ui.max_rect();
+        ui.painter().rect_filled(screen, 0, BG);
+        let width = (screen.width() - 64.).min(1100.);
+        let margin = (screen.width() - width) * 0.5;
+        self.header(ui, margin);
+        if let Some(e) = &self.error {
+            let r = row(ui, 34.);
+            ui.painter().rect_filled(r, 0, PALE);
+            fit(ui, r.shrink2(vec2(margin, 0.)), e, bold(14.), RED);
+        }
+        if self.page == Page::Dictionary && self.trail.is_empty() {
+            self.banner(ui, margin);
+        }
+        if !self.trail.is_empty() && self.word_navigation(ui, margin) {
+            return;
+        }
+        let view = Id::unique((
+            self.page,
+            self.trail.last().map(|p| p.id),
+            self.page == Page::Quiz && self.quiz.is_some(),
+        ));
+        let changed = self.last_view.replace(view).is_some_and(|old| old != view);
+        let progress = entrance(&ctx, "page entrance", changed, 0.18);
+        let body = ui
+            .available_rect_before_wrap()
+            .shrink2(vec2(margin, 0.))
+            .translate(vec2(0., 6. * (1. - progress)));
+        let mut content = ui.new_child(UiBuilder::new().id_salt("main body").max_rect(body));
+        content.multiply_opacity(0.35 + 0.65 * progress);
+        ScrollArea::vertical()
+            .id_salt((
+                self.page,
+                &self.searched,
+                self.quiz.as_ref().map(|q| q.index),
+                self.trail.last().map(|p| p.id),
+            ))
+            .auto_shrink([false, false])
+            .show(&mut content, |ui| {
+                ui.set_width(width);
+                if !self.trail.is_empty() {
+                    self.word_page(ui);
+                    ui.add_space(30.);
+                    return;
+                }
+                ui.add_space(28.);
+                match self.page {
+                    Page::Dictionary if self.searched.is_empty() => self.home(ui),
+                    Page::Dictionary => self.results(ui),
+                    Page::Lists => self.lists(ui, false),
+                    Page::List(i) => self.list(ui, i),
+                    Page::Quiz => self.quiz_page(ui),
+                    Page::Settings => self.settings(ui),
+                }
+                ui.add_space(30.);
+            });
+        if let Some(d) = self.dialog.take() {
+            self.modal(&ctx, d);
+        }
+        if let Some((msg, until)) = &self.toast {
+            let delay = until.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                self.toast = None;
+            } else {
+                let p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    Id::unique("toast"),
+                ));
+                let pos = screen.center_bottom() - vec2(0., 42.);
+                let galley = p.layout(msg.clone(), bold(15.), WHITE, 440.);
+                let r = Rect::from_center_size(pos, galley.size() + vec2(42., 22.));
+                p.rect_filled(r, 10, INK);
+                p.galley(r.min + vec2(21., 11.), galley, WHITE);
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+    fn header(&mut self, ui: &mut Ui, margin: f32) {
+        let r = row(ui, 72.);
+        ui.painter().rect_filled(r, 0, WHITE);
+        line(ui, r.left_bottom(), r.right_bottom());
+        let left = r.left_center() + vec2(margin, 0.);
+        let logo = Rect::from_center_size(left + vec2(19., 0.), vec2(38., 38.));
+        ui.painter().rect_filled(logo, 10, RED);
+        icon(ui, Icon::Book, logo.center(), 25., WHITE);
+        text(ui, left + vec2(49., -1.), "Kotoba", title(25.), INK);
+        if hit(ui, rect(left - vec2(0., 23.), 150., 46.)).clicked() {
+            self.go(Page::Dictionary);
+            self.clear();
+        }
+        let mut x = r.center().x - 180.;
+        for (page, name, i, w) in [
+            (Page::Dictionary, "Dictionary", Icon::Book, 114.),
+            (Page::Lists, "My lists", Icon::Lists, 94.),
+            (Page::Quiz, "Quiz", Icon::Quiz, 72.),
+        ] {
+            let active =
+                self.page == page || (page == Page::Lists && matches!(self.page, Page::List(_)));
+            let tab = rect(pos2(x, r.top()), w, r.height());
+            let response = hit(ui, tab);
+            let color = hover_color(&response, if active { RED } else { MUTED }, RED);
+            icon(ui, i, tab.left_center() + vec2(13., 0.), 20., color);
+            text(
+                ui,
+                tab.left_center() + vec2(31., 0.),
+                name,
+                bold(16.),
+                color,
+            );
+            if active {
+                ui.painter()
+                    .rect_filled(rect(tab.left_bottom() - vec2(0., 3.), w, 3.), 2, RED);
+            }
+            if response.clicked() {
+                self.go(page);
+            }
+            x += w + 26.;
+        }
+        let right = r.right_center() - vec2(margin, 0.);
+        let wide = r.width() >= 1000.;
+        let settings = rect(right - vec2(if wide { 258. } else { 190. }, 18.), 103., 36.);
+        if button(
+            ui,
+            settings,
+            "Settings",
+            Some(Icon::Settings),
+            if self.page == Page::Settings {
+                Outline
+            } else {
+                Plain
+            },
+        ) {
+            self.go(Page::Settings);
+        }
+        if button(
+            ui,
+            rect(
+                right - vec2(if wide { 151. } else { 82. }, 18.),
+                if wide { 95. } else { 36. },
+                36.,
+            ),
+            if wide { "History" } else { "" },
+            Some(Icon::History),
+            Plain,
+        ) {
+            self.open(Dialog::History);
+        }
+        line(ui, right - vec2(43., 11.), right - vec2(43., -11.));
+        if button(
+            ui,
+            rect(right - vec2(33., 18.), 36., 36.),
+            "",
+            Some(Icon::Info),
+            Plain,
+        ) {
+            self.open(Dialog::About);
+        }
+    }
+    fn settings(&mut self, ui: &mut Ui) {
+        let head = row(ui, 44.);
+        text(ui, head.left_center(), "Settings", title(29.), INK);
+        ui.add_space(20.);
+        let r = row(ui, 190.);
+        panel(ui, r);
+        let p = r.min + vec2(24., 0.);
+        text(ui, p + vec2(0., 27.), "Reading display", bold(19.), INK);
+        let response = ui.place(
+            rect(p + vec2(0., 48.), 124., 32.),
+            egui::Checkbox::new(
+                &mut self.library.show_romaji,
+                egui::RichText::new("Show romaji").font(font(17.)),
+            ),
+        );
+        if response.changed() {
+            set_show_romaji(ui.ctx(), self.library.show_romaji);
+            self.save();
+        }
+        text(
+            ui,
+            p + vec2(0., 91.),
+            "Display Latin-script readings throughout Kotoba.",
+            font(15.),
+            MUTED,
+        );
+        line(ui, p + vec2(0., 112.), r.right_top() + vec2(-24., 112.));
+        furigana(
+            ui,
+            rect(p + vec2(0., 119.), r.width() - 48., 65.),
+            "気を付ける",
+            "きをつける",
+            25.,
+            INK,
+            false,
+        );
+        ui.add_space(16.);
+        let r = row(ui, 92.);
+        panel(ui, r);
+        let p = r.min + vec2(24., 0.);
+        text(ui, p + vec2(0., 27.), "Motion", bold(19.), INK);
+        if ui
+            .place(
+                rect(p + vec2(0., 45.), 190., 32.),
+                egui::Checkbox::new(
+                    &mut self.library.animations,
+                    egui::RichText::new("Enable animations").font(font(17.)),
+                ),
+            )
+            .changed()
+        {
+            set_animations(ui.ctx(), self.library.animations);
+            self.save();
+        }
+    }
+    fn banner(&mut self, ui: &mut Ui, margin: f32) {
+        let compact = !self.searched.is_empty();
+        let r = row(ui, if compact { 110. } else { 222. });
+        let img_width = r.height() * self.art_size[0] as f32 / self.art_size[1] as f32;
+        let start = r.right() - img_width;
+        ui.painter().rect_filled(r, 0, BG);
+        ui.painter().with_clip_rect(r).image(
+            self.art.id(),
+            rect(pos2(start, r.top()), img_width, r.height()),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            WHITE,
+        );
+        let left = r.left_top() + vec2(margin, 0.);
+        let w = ((r.width() - margin * 2.) * 0.54).min(600.);
+        if !compact {
+            text(
+                ui,
+                left + vec2(0., 53.),
+                "Japanese Dictionary",
+                title(if w < 430. { 31. } else { 37. }),
+                INK,
+            );
+        }
+        let search = rect(left + vec2(0., if compact { 26. } else { 94. }), w, 58.);
+        ui.painter().rect_filled(
+            search.translate(vec2(0., 3.)),
+            11,
+            Color32::from_black_alpha(12),
+        );
+        let id = Id::unique("query");
+        let focused = ui.memory(|m| m.has_focus(id));
+        ui.painter().rect(
+            search,
+            11,
+            WHITE,
+            Stroke::new(1., if focused { RED } else { rgb(214, 208, 197) }),
+            StrokeKind::Inside,
+        );
+        icon(
+            ui,
+            Icon::Search,
+            search.left_center() + vec2(26., 0.),
+            22.,
+            MUTED,
+        );
+        let submit = rect(search.right_top() + vec2(-105., 7.), 98., 44.);
+        let edit_rect = rect(
+            search.min + vec2(48., 5.),
+            w - if self.query.is_empty() { 161. } else { 192. },
+            48.,
+        );
+        let edit = ui.place(
+            edit_rect,
+            TextEdit::singleline(&mut self.query)
+                .id(id)
+                .char_limit(100)
+                .frame(Frame::NONE)
+                .font(font(17.))
+                .align(egui::Align2::LEFT_CENTER)
+                .hint_text(
+                    egui::RichText::new(if w < 480. {
+                        "Search Japanese…"
+                    } else {
+                        "Search kanji, kana, romaji, or English"
+                    })
+                    .font(font(16.))
+                    .color(MUTED),
+                ),
+        );
+        if self.dialog.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+            edit.request_focus();
+        }
+        if !self.query.is_empty()
+            && button(
+                ui,
+                rect(submit.min + vec2(-37., 5.), 32., 34.),
+                "",
+                Some(Icon::Close),
+                Plain,
+            )
+        {
+            self.clear();
+            edit.request_focus();
+        }
+        if button(ui, submit, "Search", None, Primary)
+            || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+        {
+            self.search(ui.ctx());
+        }
+        if !compact {
+            let mut x = text(ui, left + vec2(1., 182.), "Try", bold(14.), MUTED).right() + 12.;
+            for term in ["桜", "食べる", "ありがとう", "neko"] {
+                let w = ui
+                    .painter()
+                    .layout_no_wrap(term.into(), font(14.), INK)
+                    .size()
+                    .x
+                    + 25.;
+                let chip = rect(pos2(x, left.y + 168.), w, 28.);
+                let response = hit(ui, chip);
+                ui.painter().rect(
+                    chip,
+                    14,
+                    hover_color(&response, Color32::from_white_alpha(135), WHITE),
+                    Stroke::new(1., Color32::from_black_alpha(21)),
+                    StrokeKind::Inside,
+                );
+                center(ui, chip.center(), term, font(14.), INK);
+                if response.clicked() {
+                    self.query = term.into();
+                    self.search(ui.ctx());
+                }
+                x += w + 9.;
+            }
+        }
+    }
+    fn home(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let gap = if width < 900. { 20. } else { 32. };
+        let w = (width - gap) * 0.615;
+        let area = row(ui, 391.);
+        let mut primary = ui.new_child(UiBuilder::new().max_rect(rect(area.min, w, area.height())));
+        let mut side = ui.new_child(UiBuilder::new().max_rect(rect(
+            area.min + vec2(w + gap, 0.),
+            width - w - gap,
+            area.height(),
+        )));
+        let head = row(&mut primary, 34.);
+        icon(
+            &primary,
+            Icon::Sun,
+            head.left_center() + vec2(12., 0.),
+            24.,
+            RED,
+        );
+        let features = data::featured();
+        let day = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / 86400;
+        let heading = if self.feature == day as usize % features.len() {
+            "Word of the day"
+        } else {
+            "Featured word"
+        };
+        text(
+            &primary,
+            head.left_center() + vec2(34., 0.),
+            heading,
+            bold(22.),
+            INK,
+        );
+        if button(
+            &mut primary,
+            rect(head.right_top() - vec2(133., 0.), 133., 34.),
+            "Another word",
+            Some(Icon::Shuffle),
+            Plain,
+        ) {
+            self.feature = (self.feature + 1) % features.len();
+        }
+        primary.add_space(16.);
+        let (word, sentence, translation) = &features[self.feature];
+        let card = row(&mut primary, 341.);
+        panel(&primary, card);
+        let p = card.min + vec2(27., 0.);
+        let word_hit = hit(
+            &mut primary,
+            rect(
+                p + vec2(0., 13.),
+                word.term.chars().count() as f32 * 48.,
+                108.,
+            ),
+        )
+        .on_hover_text("Open word page");
+        let word_rect = furigana(
+            &primary,
+            rect(p + vec2(0., 12.), (card.width() - 220.).max(100.), 110.),
+            &word.term,
+            &word.reading,
+            48.,
+            hover_color(&word_hit, INK, RED),
+            false,
+        );
+        if word_hit.clicked() {
+            self.show_word(word.clone());
+        }
+        if button(
+            &mut primary,
+            rect(word_rect.right_center() + vec2(9., -16.), 32., 32.),
+            "",
+            Some(Icon::Copy),
+            Plain,
+        ) {
+            ui.ctx().copy_text(word.term.clone());
+            self.notify("Word copied");
+        }
+        self.add_button(&mut primary, card.right_top() + vec2(-149., 28.), word);
+        let tag = rect(p + vec2(0., 144.), 61., 27.);
+        primary.painter().rect_filled(tag, 6, rgb(228, 242, 236));
+        center(&primary, tag.center(), &word.kind, bold(14.), GREEN);
+        fit(
+            &primary,
+            rect(tag.right_top() + vec2(14., -3.), card.width() - 126., 33.),
+            &word.meanings[0],
+            font(18.),
+            INK,
+        );
+        line(
+            &primary,
+            p + vec2(0., 199.),
+            card.right_top() + vec2(-27., 199.),
+        );
+        text(
+            &primary,
+            p + vec2(0., 228.),
+            "Example sentence",
+            bold(14.5),
+            MUTED,
+        );
+        fit(
+            &primary,
+            rect(p + vec2(0., 245.), w - 48., 36.),
+            sentence,
+            font(20.),
+            INK,
+        );
+        fit(
+            &primary,
+            rect(p + vec2(0., 281.), w - 48., 36.),
+            translation,
+            font(16.),
+            MUTED,
+        );
+        let head = row(&mut side, 34.);
+        icon(
+            &side,
+            Icon::Lists,
+            head.left_center() + vec2(12., 0.),
+            22.,
+            RED,
+        );
+        text(
+            &side,
+            head.left_center() + vec2(34., 0.),
+            "My lists",
+            bold(22.),
+            INK,
+        );
+        let view = rect(head.right_top() - vec2(87., 0.), 87., 34.);
+        let res = hit(&mut side, view);
+        text(
+            &side,
+            view.left_center() + vec2(6., 0.),
+            "View all",
+            bold(15.),
+            RED,
+        );
+        icon(
+            &side,
+            Icon::Arrow,
+            view.right_center() - vec2(11., 0.),
+            17.,
+            RED,
+        );
+        if res.clicked() {
+            self.go(Page::Lists);
+        }
+        side.add_space(16.);
+        let card = row(&mut side, 270.);
+        panel(&side, card);
+        for i in 0..self.library.lists.len().min(3) {
+            let r = rect(card.min + vec2(1., i as f32 * 90.), card.width() - 2., 90.);
+            if i > 0 {
+                line(&side, r.min + vec2(20., 0.), r.right_top() - vec2(20., 0.));
+            }
+            if self.list_row(&mut side, r, i, false) {
+                self.go(Page::List(i));
+            }
+        }
+        if self.library.lists.len() < 3 {
+            let r = rect(
+                card.min + vec2(15., 20. + self.library.lists.len() as f32 * 90.),
+                card.width() - 30.,
+                48.,
+            );
+            if button(&mut side, r, "Create a list", Some(Icon::Plus), Outline) {
+                self.open(Dialog::Name(None, None));
+            }
+        }
+        side.add_space(17.);
+        let quiz = row(&mut side, 54.);
+        if button(
+            &mut side,
+            quiz,
+            "Practice with a quiz",
+            Some(Icon::Quiz),
+            Primary,
+        ) {
+            self.go(Page::Quiz);
+        }
+        if !self.library.recent.is_empty() {
+            ui.add_space(20.);
+            let head = row(ui, 32.);
+            text(ui, head.left_center(), "Recent searches", bold(17.), INK);
+            let mut x = head.left() + 150.;
+            for (q, _) in self.library.recent.iter().take(6) {
+                let w = ui
+                    .painter()
+                    .layout_no_wrap(q.clone(), font(15.), INK)
+                    .size()
+                    .x
+                    + 30.;
+                if x + w > head.right() {
+                    break;
+                }
+                if button(ui, rect(pos2(x, head.top()), w, 32.), q, None, Outline) {
+                    self.query = q.clone();
+                    self.search(ui.ctx());
+                    break;
+                }
+                x += w + 8.;
+            }
+        }
+    }
+    fn add_button(&mut self, ui: &mut Ui, pos: Pos2, word: &Word) {
+        let saved = self
+            .library
+            .lists
+            .iter()
+            .any(|l| l.words.iter().any(|w| w.same(word)));
+        let (label, i) = if saved {
+            ("Saved", Icon::Check)
+        } else {
+            ("Add to list", Icon::Plus)
+        };
+        if button(ui, rect(pos, 125., 37.), label, Some(i), Outline) {
+            self.open(Dialog::Save(word.clone()));
+        }
+    }
+}

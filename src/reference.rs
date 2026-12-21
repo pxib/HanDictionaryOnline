@@ -1,0 +1,803 @@
+//! Offline supplementary dictionary. See tools/build_reference.py for the file format.
+use crate::conjugation::{self, Class, advanced};
+use crate::data::{self, InflectionMatch, Word};
+use crate::dictionary::normalize;
+use flate2::read::ZlibDecoder;
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{collections::HashMap, io::Read, sync::LazyLock};
+use wana_kana::ConvertJapanese;
+
+const INDEX: &[u8] = include_bytes!("../assets/reference.bin");
+static TAGS: LazyLock<HashMap<String, String>> =
+    LazyLock::new(|| records(":pos").pop().unwrap_or_default());
+
+fn records<T: DeserializeOwned>(key: &str) -> Vec<T> {
+    let bucket = key
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| (i + 1) * b as usize)
+        .sum::<usize>()
+        % 1024;
+    let offset =
+        |i: usize| u32::from_le_bytes(INDEX[4 * i..4 * i + 4].try_into().unwrap()) as usize;
+    let mut raw = String::new();
+    let mut compressed = ZlibDecoder::new(&INDEX[offset(bucket)..offset(bucket + 1)]);
+    compressed
+        .read_to_string(&mut raw)
+        .expect("embedded reference bucket");
+    raw.lines()
+        .filter_map(|line| line.strip_prefix(key)?.strip_prefix('\t'))
+        .filter_map(|value| serde_json::from_str(value).ok())
+        .collect()
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Sense {
+    pub meaning: String,
+    pos: Vec<String>,
+    pub notes: Vec<String>,
+    pub examples: Vec<[String; 3]>,
+    spellings: Vec<String>,
+    readings: Vec<String>,
+}
+impl Sense {
+    pub fn kind(&self) -> String {
+        self.pos
+            .iter()
+            .map(|code| match code.as_str() {
+                "n" => "Noun",
+                "v1" => "Ichidan verb",
+                "vt" => "Transitive",
+                "vi" => "Intransitive",
+                "vs" => "Suru verb",
+                "adj-i" => "I-adjective",
+                "adj-na" => "Na-adjective",
+                "adv" => "Adverb",
+                "exp" => "Expression",
+                "int" => "Interjection",
+                s if s.starts_with("v5") => "Godan verb",
+                _ => TAGS.get(code).map_or(code.as_str(), String::as_str),
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct Entry {
+    pub forms: Vec<[String; 2]>,
+    pub common: bool,
+    pub senses: Vec<Sense>,
+}
+impl Entry {
+    fn matches(&self, term: &str, sound: &str) -> bool {
+        self.forms
+            .iter()
+            .any(|[t, r]| (t == term || term == r) && (sound.is_empty() || r == sound))
+    }
+    fn restrict(&mut self, term: &str, reading: &str) {
+        self.senses.retain(|s| {
+            (s.spellings.is_empty() || s.spellings.iter().any(|t| t == term))
+                && (s.readings.is_empty() || s.readings.iter().any(|r| r == reading))
+        });
+    }
+    fn classes(&self, spelling: &str) -> u64 {
+        let spelling = normalize(spelling);
+        self.senses
+            .iter()
+            .flat_map(|s| &s.pos)
+            .fold(0, |classes, tag| {
+                classes
+                    | Class::from_tag(tag, &spelling).map_or(0, Class::bit)
+                    | advanced::class_from_tag(tag, &spelling).map_or(0, Class::bit)
+            })
+    }
+    fn transitive(&self) -> bool {
+        self.senses
+            .iter()
+            .any(|s| s.pos.iter().any(|tag| tag == "vt"))
+    }
+    pub fn as_word(&self, t: &str, r: &str) -> Option<Word> {
+        Some(Word {
+            term: t.into(),
+            reading: r.into(),
+            kind: self.senses.first()?.kind(),
+            meanings: self.senses.iter().map(|s| s.meaning.clone()).collect(),
+            common: self.common,
+            jlpt: String::new(),
+            inflection: None,
+        })
+    }
+}
+
+fn find(term: &str, reading: &str, meaning: &str) -> Option<Entry> {
+    let mut entries = records::<Entry>(term);
+    entries.retain(|e| e.matches(term, reading));
+    // Do not infer a reading for a handwritten flashcard with ambiguous kanji.
+    if reading.is_empty()
+        && (entries.len() != 1
+            || entries[0]
+                .forms
+                .iter()
+                .any(|p| p[1] != entries[0].forms[0][1]))
+    {
+        return None;
+    }
+    let mut entry = entries.into_iter().max_by_key(|e| {
+        (
+            e.senses
+                .iter()
+                .any(|s| s.meaning.eq_ignore_ascii_case(meaning)),
+            e.common,
+        )
+    })?;
+    let r = if reading.is_empty() {
+        entry.forms.first()?.get(1)?.clone()
+    } else {
+        reading.to_owned()
+    };
+    entry.restrict(term, &r);
+    Some(entry)
+}
+
+/// Find readable lexical boundaries using matching written forms and readings.
+/// Full dictionary entries compete with shorter words, so a dictionary entry
+/// for an entire compound does not prevent meaningful internal boundaries.
+pub fn segmented_romaji(term: &str, reading: &str) -> String {
+    use wana_kana::IsJapaneseChar;
+
+    let chunks: Vec<_> = reading
+        .split(|c: char| c.is_whitespace() || c == '・')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if chunks.len() != 1 {
+        return chunks
+            .iter()
+            .map(|s| s.to_romaji())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let count = term.chars().count();
+    if !(3..=24).contains(&count) || !term.chars().all(|c| c.is_japanese()) {
+        return reading.to_romaji();
+    }
+    let mut segmenter = RomajiSegmenter::default();
+    segmenter
+        .split(term, &reading.to_hiragana(), true)
+        .map_or_else(|| reading.to_romaji(), |(_, words)| words.join(" "))
+}
+
+#[derive(Clone)]
+struct RomajiCandidate {
+    reading: String,
+    cost: usize,
+}
+
+type Segmentation = (usize, Vec<String>);
+
+#[derive(Default)]
+struct RomajiSegmenter<'a> {
+    candidates: HashMap<&'a str, Vec<RomajiCandidate>>,
+    memo: HashMap<(usize, usize), Option<Segmentation>>,
+}
+
+impl<'a> RomajiSegmenter<'a> {
+    fn lexical_candidates(term: &str, whole: bool) -> Vec<RomajiCandidate> {
+        use wana_kana::IsJapaneseChar;
+        let length = term.chars().count();
+        let kanji = term.chars().filter(|c| c.is_kanji() || *c == '々').count();
+        if length == 1 && kanji == 0 {
+            return vec![];
+        }
+        let mut candidates = Vec::new();
+        for entry in records::<Entry>(term) {
+            // Rare all-kana homographs are weak evidence of a lexical boundary.
+            if !entry.common && kanji == 0 && !whole {
+                continue;
+            }
+            for [written, reading] in &entry.forms {
+                if written != term && reading != term {
+                    continue;
+                }
+                let cost = entry
+                    .senses
+                    .iter()
+                    .filter(|sense| {
+                        (sense.spellings.is_empty() || sense.spellings.contains(written))
+                            && (sense.readings.is_empty() || sense.readings.contains(reading))
+                            && !sense.pos.iter().any(|p| {
+                                matches!(
+                                    p.as_str(),
+                                    "pref"
+                                        | "suf"
+                                        | "n-pref"
+                                        | "n-suf"
+                                        | "prt"
+                                        | "ctr"
+                                        | "aux"
+                                        | "aux-v"
+                                        | "aux-adj"
+                                )
+                            })
+                    })
+                    .map(|sense| {
+                        let expression = sense
+                            .pos
+                            .iter()
+                            .any(|p| p == "exp" || (p == "int" && length > 5));
+                        let fixed_word = sense.pos.iter().any(|p| {
+                            p == "adv"
+                                || p == "adj-na"
+                                || p == "adj-i"
+                                || p == "v1"
+                                || p.starts_with("v5")
+                        });
+                        // A new token has a cost, especially a single kanji. Two- and
+                        // three-kanji words, inflected words and mixed-script stems
+                        // stay cohesive, while long noun compounds become cheaper
+                        // to read as independent lexical units.
+                        let compound = if fixed_word {
+                            0
+                        } else {
+                            kanji.saturating_sub(2) * 4
+                        };
+                        5 + usize::from(!entry.common && kanji > 0) * 2
+                            + usize::from(length == 1) * 2
+                            + if expression { 10 } else { compound }
+                    })
+                    .min();
+                if let Some(cost) = cost {
+                    candidates.push(RomajiCandidate {
+                        reading: reading.to_hiragana(),
+                        cost,
+                    });
+                }
+            }
+        }
+        candidates
+    }
+
+    fn split(&mut self, term: &'a str, sound: &str, first: bool) -> Option<Segmentation> {
+        if term.is_empty() {
+            return sound.is_empty().then(|| (0, vec![]));
+        }
+        if sound.is_empty() {
+            return None;
+        }
+        let key = (term.len(), sound.len());
+        if let Some(previous) = self.memo.get(&key) {
+            return previous.clone();
+        }
+        let ends = term
+            .char_indices()
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(term.len()));
+        let mut best: Option<Segmentation> = None;
+        for end in ends.collect::<Vec<_>>().into_iter().rev() {
+            let prefix = &term[..end];
+            let particle = matches!(
+                prefix,
+                "は" | "が" | "を" | "に" | "へ" | "で" | "と" | "の" | "も" | "か" | "ね" | "よ"
+            );
+            let mut candidates = self
+                .candidates
+                .entry(prefix)
+                .or_insert_with(|| Self::lexical_candidates(prefix, first && end == term.len()))
+                .clone();
+            if !first && particle {
+                candidates.push(RomajiCandidate {
+                    reading: prefix.to_owned(),
+                    cost: 1,
+                });
+            }
+            if !first
+                && matches!(
+                    prefix,
+                    "です"
+                        | "でした"
+                        | "ございます"
+                        | "ください"
+                        | "ありません"
+                        | "します"
+                        | "する"
+                )
+            {
+                candidates.push(RomajiCandidate {
+                    reading: prefix.to_owned(),
+                    cost: 3,
+                });
+            }
+            for candidate in candidates {
+                let Some(rest) = sound.strip_prefix(&candidate.reading) else {
+                    continue;
+                };
+                if best
+                    .as_ref()
+                    .is_some_and(|(cost, _)| *cost <= candidate.cost)
+                {
+                    continue;
+                }
+                let Some((tail_cost, mut tail)) = self.split(&term[end..], rest, false) else {
+                    continue;
+                };
+                let total = candidate.cost + tail_cost;
+                if best
+                    .as_ref()
+                    .is_some_and(|(cost, words)| (total, tail.len() + 1) >= (*cost, words.len()))
+                {
+                    continue;
+                }
+                let roman = match (particle, prefix) {
+                    (true, "は") => "wa".to_owned(),
+                    (true, "へ") => "e".to_owned(),
+                    (true, "を") => "o".to_owned(),
+                    _ => candidate.reading.to_romaji(),
+                };
+                tail.insert(0, roman);
+                best = Some((total, tail));
+            }
+            // No multi-token reading can beat a regular standalone word.
+            if end == term.len()
+                && best
+                    .as_ref()
+                    .is_some_and(|(cost, _)| *cost <= if first { 5 } else { 1 })
+            {
+                break;
+            }
+        }
+        self.memo.insert(key, best.clone());
+        best
+    }
+}
+
+#[test]
+fn romaji_lexical_spacing() {
+    for (term, reading, expected) in [
+        ("食べる", "たべる", "taberu"),
+        ("木漏れ日", "こもれび", "komorebi"),
+        ("ありがとう", "ありがとう", "arigatou"),
+        ("こんにちは", "こんにちは", "konnichiha"),
+        ("気を付ける", "きをつける", "ki o tsukeru"),
+        (
+            "おはようございます",
+            "おはようございます",
+            "ohayou gozaimasu",
+        ),
+        ("勉強する", "べんきょうする", "benkyou suru"),
+        (
+            "日本語を勉強する",
+            "にほんごをべんきょうする",
+            "nihongo o benkyou suru",
+        ),
+        ("アイス・クリーム", "アイス・クリーム", "aisu kuriimu"),
+        ("私 は 学生", "わたし は がくせい", "watashi ha gakusei"),
+    ] {
+        assert_eq!(segmented_romaji(term, reading), expected, "{term}");
+    }
+}
+
+#[test]
+fn romaji_compound_boundaries() {
+    for (term, reading, expected) in [
+        (
+            "立ち入り禁止区域",
+            "たちいりきんしくいき",
+            "tachiiri kinshi kuiki",
+        ),
+        (
+            "立入禁止区域",
+            "たちいりきんしくいき",
+            "tachiiri kinshi kuiki",
+        ),
+        ("立ち入り禁止", "たちいりきんし", "tachiiri kinshi"),
+        ("国際空港", "こくさいくうこう", "kokusai kuukou"),
+        ("国際連合", "こくさいれんごう", "kokusai rengou"),
+        ("東京大学", "とうきょうだいがく", "toukyou daigaku"),
+        ("日本語学校", "にほんごがっこう", "nihongo gakkou"),
+        ("日常生活", "にちじょうせいかつ", "nichijou seikatsu"),
+        ("取り扱い注意", "とりあつかいちゅうい", "toriatsukai chuui"),
+        (
+            "日本語能力試験",
+            "にほんごのうりょくしけん",
+            "nihongo nouryoku shiken",
+        ),
+        ("自動販売機", "じどうはんばいき", "jidou hanbaiki"),
+        (
+            "取り扱い説明書",
+            "とりあつかいせつめいしょ",
+            "toriatsukai setsumeisho",
+        ),
+    ] {
+        assert_eq!(segmented_romaji(term, reading), expected, "{term}");
+    }
+}
+
+#[test]
+fn romaji_preserves_lexical_words_and_mixed_expressions() {
+    for (term, reading, expected) in [
+        ("立ち入り", "たちいり", "tachiiri"),
+        ("取り扱い", "とりあつかい", "toriatsukai"),
+        ("申し込み", "もうしこみ", "moushikomi"),
+        ("読み書き", "よみかき", "yomikaki"),
+        ("食べ物", "たべもの", "tabemono"),
+        ("お好み焼き", "おこのみやき", "okonomiyaki"),
+        ("木漏れ日", "こもれび", "komorebi"),
+        ("日本語", "にほんご", "nihongo"),
+        ("新幹線", "しんかんせん", "shinkansen"),
+        ("一生懸命", "いっしょうけんめい", "isshoukenmei"),
+        ("今日", "きょう", "kyou"),
+        ("明後日", "あさって", "asatte"),
+        ("五月雨", "さみだれ", "samidare"),
+        ("大人", "おとな", "otona"),
+        ("今日の予定", "きょうのよてい", "kyou no yotei"),
+        ("大人料金", "おとなりょうきん", "otona ryoukin"),
+        (
+            "申し訳ありません",
+            "もうしわけありません",
+            "moushiwake arimasen",
+        ),
+        ("お疲れ様です", "おつかれさまです", "otsukaresama desu"),
+        ("目を覚ます", "めをさます", "me o samasu"),
+        (
+            "日本語を勉強する",
+            "にほんごをべんきょうする",
+            "nihongo o benkyou suru",
+        ),
+        ("食べました", "たべました", "tabemashita"),
+    ] {
+        assert_eq!(segmented_romaji(term, reading), expected, "{term}");
+    }
+}
+
+pub fn local_matches(q: &str) -> Vec<Word> {
+    if q.is_empty() || q.chars().count() > 90 || q.starts_with(['@', ':']) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for mut entry in records::<Entry>(q) {
+        if let Some([_, r]) = entry.forms.iter().find(|[t, r]| t == q || r == q).cloned() {
+            entry.restrict(q, &r);
+            if let Some(word) = entry.as_word(q, &r) {
+                out.push(word);
+            }
+        }
+    }
+    let kana = if q.is_ascii() {
+        q.to_hiragana()
+    } else {
+        q.to_owned()
+    };
+    if !kana.chars().any(|c| c.is_ascii_alphabetic()) {
+        for key in std::iter::once(kana.clone()).chain(
+            records::<Vec<String>>(&format!("@{kana}"))
+                .into_iter()
+                .flatten(),
+        ) {
+            if key != q
+                && let Some(word) = find(&key, &kana, "").and_then(|e| e.as_word(&key, &kana))
+                && !out.iter().any(|w| w.same(&word))
+            {
+                out.push(word);
+            }
+        }
+    }
+    out.sort_by_key(|w| (w.term != q, !w.common));
+    out
+}
+
+/// Resolve inflected queries against the attested dictionary classes.
+pub fn deinflected_matches(query: &str) -> Vec<Word> {
+    let query = crate::dictionary::inflection_surface(query);
+    if query.chars().count() < 2
+        || query.chars().count() > 90
+        || query.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return Vec::new();
+    }
+    let surface = query.as_str();
+    let candidates = conjugation::candidates(surface);
+    let mut matches = Vec::<(bool, Word)>::new();
+    for base in candidates.lookup_terms() {
+        let mut keys = vec![base.to_owned()];
+        keys.extend(
+            records::<Vec<String>>(&format!("@{base}"))
+                .into_iter()
+                .flatten(),
+        );
+        let katakana = base.to_katakana();
+        if katakana != base {
+            keys.push(katakana);
+        }
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            for entry in records::<Entry>(&key) {
+                for [term, reading] in &entry.forms {
+                    if normalize(term) != base && normalize(reading) != base {
+                        continue;
+                    }
+                    // Keep sense restrictions specific to the matched spelling and reading.
+                    let mut matching = Entry {
+                        forms: Vec::new(),
+                        common: entry.common,
+                        senses: entry.senses.clone(),
+                    };
+                    matching.restrict(term, reading);
+                    let classes = matching.classes(base);
+                    let standard = candidates
+                        .by_base
+                        .get(base)
+                        .is_some_and(|rows| rows.iter().any(|row| row.classes & classes != 0));
+                    let analyses =
+                        candidates.analyses(base, classes, matching.transitive(), surface);
+                    if analyses.is_empty()
+                        || normalize(term) == surface
+                        || normalize(reading) == surface
+                    {
+                        continue;
+                    }
+                    if let Some(mut word) = matching.as_word(term, reading) {
+                        word.inflection = Some(InflectionMatch {
+                            surface: surface.to_owned(),
+                            analyses,
+                        });
+                        matches.push((standard, word));
+                    }
+                }
+            }
+        }
+    }
+    matches.sort_by(|(a, x), (b, y)| {
+        (!a, !x.common, &x.term, &x.reading).cmp(&(!b, !y.common, &y.term, &y.reading))
+    });
+    let mut out = Vec::<Word>::new();
+    for (_, word) in matches {
+        if let Some(existing) = out.iter_mut().find(|w| w.same(&word)) {
+            existing.merge_inflection(&word);
+        } else {
+            out.push(word);
+        }
+    }
+    out.truncate(20);
+    out
+}
+
+#[derive(Deserialize)]
+pub struct Kanji {
+    pub strokes: u8,
+    pub radical: Option<u8>,
+    pub on: Vec<String>,
+    pub kun: Vec<String>,
+    pub meanings: Vec<String>,
+    words: Vec<[String; 2]>,
+}
+impl Kanji {
+    pub fn related(&self, exclude: &str) -> Vec<Word> {
+        self.words
+            .iter()
+            .filter(|[t, _]| t != exclude)
+            .filter_map(|[t, r]| find(t, r, "")?.as_word(t, r))
+            .take(5)
+            .collect()
+    }
+}
+
+pub struct Details {
+    pub word: Word,
+    pub entry: Entry,
+    pub kanji: Vec<(char, Kanji)>,
+    pub conjugation: Vec<conjugation::ConjugatedForm>,
+    pub conjugation_readings: Vec<conjugation::ConjugatedForm>,
+    pub advanced_conjugation: Vec<advanced::Form>,
+    pub advanced_readings: Vec<advanced::Form>,
+}
+impl Details {
+    pub fn new(word: Word) -> Self {
+        let mut entry = find(&word.term, &word.reading, &word.meanings[0]).unwrap_or_default();
+        if entry.senses.is_empty() {
+            entry.senses = word
+                .meanings
+                .iter()
+                .map(|m| Sense {
+                    meaning: m.clone(),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        if let Some((_, ja, en)) = data::featured().into_iter().find(|(w, _, _)| w.same(&word)) {
+            entry.senses[0]
+                .examples
+                .insert(0, [ja.into(), en.into(), String::new()]);
+        }
+        let mut kanji = Vec::new();
+        for c in word.term.chars() {
+            if !matches!(c,'㐀'..='鿿'|'豈'..='﫿'|'\u{20000}'..='\u{323af}')
+                || kanji.iter().any(|(ch, _)| *ch == c)
+            {
+                continue;
+            }
+            if let Some(k) = records::<Kanji>(&format!(":{c}")).pop() {
+                kanji.push((c, k));
+            }
+        }
+        let classes = entry.classes(&word.term);
+        let conjugation = conjugation::forms(&word.term, classes);
+        let advanced_conjugation = advanced::forms(&word.term, classes, entry.transitive());
+        let reading = if word.reading.is_empty() {
+            entry
+                .forms
+                .iter()
+                .find(|[term, _]| term == &word.term)
+                .map_or("", |[_, reading]| reading.as_str())
+        } else {
+            &word.reading
+        };
+        let reading_classes = if reading == word.term || reading.is_empty() {
+            0
+        } else {
+            classes & entry.classes(reading)
+        };
+        let conjugation_readings = conjugation::forms(reading, reading_classes);
+        let advanced_readings = advanced::forms(reading, reading_classes, entry.transitive());
+        Self {
+            word,
+            entry,
+            kanji,
+            conjugation,
+            conjugation_readings,
+            advanced_conjugation,
+            advanced_readings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn entries_and_inflection() {
+        let d = Details::new(Word::new("食べる", "たべる", "eat", "Verb"));
+        assert_eq!(d.entry.senses[0].meaning, "to eat");
+        assert!(!d.entry.senses[0].examples.is_empty());
+        assert_eq!(d.kanji[0].1.strokes, 9);
+        assert!(d.kanji[0].1.on.contains(&"ショク".to_owned()));
+        for (label, expected) in [
+            ("polite", "食べます"),
+            ("negative", "食べない"),
+            ("past", "食べた"),
+            ("te-form", "食べて"),
+        ] {
+            assert!(
+                d.conjugation
+                    .iter()
+                    .any(|row| row.label == label && row.variants.iter().any(|v| v == expected))
+            );
+        }
+        assert!(
+            d.advanced_conjugation
+                .iter()
+                .any(|row| row.spelling == "食べてる")
+        );
+        assert!(
+            Details::new(Word::new("猫", "ねこ", "cat", "Noun"))
+                .conjugation
+                .is_empty()
+        );
+    }
+    #[test]
+    fn deinflection_matches_dictionary_classes() {
+        for (query, base) in [
+            ("食べました", "食べる"),
+            ("泳いだ", "泳ぐ"),
+            ("高くない", "高い"),
+            ("食べている", "食べる"),
+            ("たべました", "食べる"),
+            ("tabemashita", "食べる"),
+        ] {
+            let words = deinflected_matches(query);
+            assert!(words.iter().any(|w| w.term == base), "{query}: {words:?}");
+        }
+    }
+    #[test]
+    fn deinflection_preserves_rule_breakdowns() {
+        let words = deinflected_matches("待ってる");
+        let found = words
+            .iter()
+            .find(|word| word.term == "待つ")
+            .unwrap()
+            .inflection
+            .as_ref()
+            .unwrap();
+        assert_eq!(found.analyses.len(), 1, "{found:?}");
+        assert_eq!(
+            found.analyses[0].chain,
+            ["待つ", "待って", "待っている", "待ってる"]
+        );
+        let words = deinflected_matches("取り戻せなかった");
+        let word = words
+            .iter()
+            .find(|word| word.term == "取り戻す")
+            .expect("取り戻す");
+        let found = word.inflection.as_ref().unwrap();
+        assert_eq!(found.surface, "取り戻せなかった");
+        assert!(
+            found
+                .analyses
+                .iter()
+                .any(|analysis| analysis.label == "Potential · Negative · Past"
+                    && analysis.chain
+                        == ["取り戻す", "取り戻せる", "取り戻せない", "取り戻せなかった"]),
+            "{found:?}"
+        );
+        let words = deinflected_matches("食べられなかった");
+        let found = words
+            .iter()
+            .find(|word| word.term == "食べる")
+            .unwrap()
+            .inflection
+            .as_ref()
+            .unwrap();
+        for label in ["Potential · Negative · Past", "Passive · Negative · Past"] {
+            assert!(
+                found
+                    .analyses
+                    .iter()
+                    .any(|analysis| analysis.label == label),
+                "{found:?}"
+            );
+        }
+        let words = deinflected_matches("読んじゃった");
+        let found = words
+            .iter()
+            .find(|word| word.term == "読む")
+            .unwrap()
+            .inflection
+            .as_ref()
+            .unwrap();
+        assert!(
+            found
+                .analyses
+                .iter()
+                .any(|analysis| analysis.chain.iter().any(|form| form == "読んでしまった")),
+            "{found:?}"
+        );
+        let words = deinflected_matches("食べている");
+        let found = words
+            .iter()
+            .find(|word| word.term == "食べる")
+            .unwrap()
+            .inflection
+            .as_ref()
+            .unwrap();
+        assert!(
+            found
+                .analyses
+                .iter()
+                .any(|analysis| analysis.chain == ["食べる", "食べて", "食べている"]),
+            "{found:?}"
+        );
+        assert!(
+            local_matches("取り戻す")
+                .iter()
+                .all(|word| word.inflection.is_none())
+        );
+    }
+    #[test]
+    fn exact_reading_and_custom_fallback() {
+        let unknown = Details::new(Word::new("家", "まいほーむ", "My home", ""));
+        assert_eq!(unknown.entry.senses[0].meaning, "My home");
+        assert!(unknown.entry.forms.is_empty());
+        assert_eq!(
+            find("水", "みず", "").unwrap().senses[0].meaning,
+            "water (esp. cool or cold)"
+        );
+        assert!(local_matches("taberu").iter().any(|w| w.term == "食べる"));
+        let old: Word = serde_json::from_str(
+            r#"{"term":"猫","reading":"ねこ","kind":"Noun","meanings":["Cat"]}"#,
+        )
+        .unwrap();
+        assert_eq!(Details::new(old).kanji[0].0, '猫');
+    }
+}

@@ -1,0 +1,817 @@
+use super::*;
+use crate::conjugation::advanced::Section;
+use crate::reference::{Details, Kanji};
+use egui::FontId;
+
+pub(super) struct WordPage {
+    pub id: u64,
+    details: Details,
+    selected: usize,
+    loaded: usize,
+    related: Vec<Word>,
+    conjugation_variety: Option<Section>,
+    conjugation_group: i32,
+    conjugation_query: String,
+}
+
+impl App {
+    pub(super) fn conjugation_dialog(&mut self, ctx: &Context) {
+        let Some(state) = self.trail.last_mut() else {
+            return;
+        };
+        let max_size = (ctx.content_rect().size() - vec2(92., 92.)).max(vec2(220., 200.));
+        let min_size = vec2(360., 310.).min(max_size);
+        let id = Id::unique(("conjugations", state.id));
+        let progress = entrance(
+            ctx,
+            "conjugation entrance",
+            std::mem::take(&mut self.opening_conjugations),
+            0.18,
+        );
+        let scale = 0.98 + 0.02 * progress;
+        let transform = egui::emath::TSTransform::new(
+            ctx.content_rect().center().to_vec2() * (1. - scale),
+            scale,
+        );
+        let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).fade_in(false))
+            .backdrop_color(Color32::from_black_alpha((100. * progress) as u8))
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(0.3 + 0.7 * progress);
+                ui.with_visual_transform(transform, |ui| {
+                    frame
+                        .show(ui, |ui| {
+                            egui::Resize::default()
+                                .id(Id::unique(("conjugation dialog size", state.id)))
+                                .default_size(vec2(640., 590.).min(max_size))
+                                .min_size(min_size)
+                                .max_size(max_size)
+                                .with_stroke(false)
+                                .show(ui, |ui| conjugation_dialog_body(ui, state))
+                        })
+                        .inner
+                })
+                .inner
+            });
+        if !modal.inner && !modal.should_close() {
+            self.dialog = Some(Dialog::Conjugations);
+        }
+    }
+
+    pub(super) fn show_word(&mut self, word: Word) {
+        let details = Details::new(word);
+        let related = details
+            .kanji
+            .first()
+            .map(|(_, k)| k.related(&details.word.term))
+            .unwrap_or_default();
+        self.next_detail_id += 1;
+        self.trail.push(WordPage {
+            id: self.next_detail_id,
+            details,
+            selected: 0,
+            loaded: 0,
+            related,
+            conjugation_variety: None,
+            conjugation_group: 0,
+            conjugation_query: String::new(),
+        });
+    }
+    pub(super) fn word_navigation(&mut self, ui: &mut Ui, margin: f32) -> bool {
+        let state = self.trail.pop().expect("word page");
+        let word = &state.details.word;
+        let top = row(ui, 74.).shrink2(vec2(margin, 0.));
+        let back = if let Some(parent) = self.trail.last() {
+            format!("Back to {}", parent.details.word.term)
+        } else {
+            match self.page {
+                Page::List(_) => "Back to list".into(),
+                Page::Quiz => "Back to quiz".into(),
+                Page::Dictionary if !self.searched.is_empty() => "Back to results".into(),
+                _ => "Back to dictionary".into(),
+            }
+        };
+        let area = rect(top.left_center() - vec2(0., 19.), 220., 38.);
+        let res = hit(ui, area);
+        let color = hover_color(&res, MUTED, RED);
+        icon(
+            ui,
+            Icon::Back,
+            area.left_center() + vec2(10., 0.),
+            19.,
+            color,
+        );
+        fit(
+            ui,
+            rect(area.min + vec2(27., 0.), 190., 38.),
+            &back,
+            bold(15.),
+            color,
+        );
+        if res.clicked()
+            || (self.dialog.is_none()
+                && ui.input(|i| {
+                    i.key_pressed(Key::Escape) || i.modifiers.alt && i.key_pressed(Key::ArrowLeft)
+                }))
+        {
+            ui.ctx().request_repaint();
+            return true;
+        }
+        if button(
+            ui,
+            rect(top.right_center() - vec2(267., 19.), 130., 38.),
+            "Copy word",
+            Some(Icon::Copy),
+            Plain,
+        ) {
+            ui.ctx().copy_text(word.term.clone());
+            self.notify("Word copied");
+        }
+        self.add_button(ui, top.right_center() - vec2(125., 19.), word);
+        self.trail.push(state);
+        false
+    }
+    pub(super) fn word_page(&mut self, ui: &mut Ui) {
+        let mut state = self.trail.pop().expect("word page");
+        let d = &state.details;
+        let word = &d.word;
+        let summary = row(ui, 135.);
+        let image_width = (summary.width() * 0.48).min(419.);
+        let cut = summary.right() - image_width;
+        let left = Rect::from_min_max(summary.min, pos2(cut + 1., summary.bottom()));
+        let right = rect(pos2(cut, summary.top()), image_width, summary.height());
+        egui::Image::new(&self.art)
+            .uv(Rect::from_min_max(pos2(0.16, 0.), pos2(0., 1.)))
+            .corner_radius(egui::CornerRadius {
+                nw: 14,
+                sw: 14,
+                ne: 0,
+                se: 0,
+            })
+            .paint_at(ui, left);
+        egui::Image::new(&self.art)
+            .corner_radius(egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 14,
+                se: 14,
+            })
+            .paint_at(ui, right);
+        let p = summary.min + vec2(25., 0.);
+        let available = cut - p.x + image_width * 0.12;
+        let kana = if word.reading.is_empty() {
+            d.entry
+                .forms
+                .iter()
+                .find(|pair| pair[0] == word.term)
+                .map_or("", |pair| pair[1].as_str())
+        } else {
+            word.reading.as_str()
+        };
+        let term_bounds = furigana(
+            ui,
+            rect(p + vec2(0., 8.), available, 116.),
+            &word.term,
+            kana,
+            47.,
+            INK,
+            false,
+        );
+        let mut x = term_bounds.right() + 18.;
+        for (label, bg, fg) in [
+            (
+                if d.entry.common || word.common {
+                    "Common"
+                } else {
+                    ""
+                },
+                rgb(227, 243, 235),
+                GREEN,
+            ),
+            (word.jlpt.as_str(), rgb(229, 237, 249), rgb(53, 87, 137)),
+        ] {
+            if label.is_empty() {
+                continue;
+            }
+            let w = ui
+                .painter()
+                .layout_no_wrap(label.into(), bold(14.), fg)
+                .size()
+                .x
+                + 28.;
+            if x + w > p.x + available {
+                break;
+            }
+            let badge = rect(pos2(x, p.y + 33.), w, 29.);
+            ui.painter().rect_filled(badge, 7, bg);
+            center(ui, badge.center(), label, bold(14.), fg);
+            x += w + 8.;
+        }
+        ui.add_space(22.);
+        if let Some(found) = &word.inflection {
+            inflection_breakdown(ui, found);
+            ui.add_space(14.);
+        }
+        if !d.conjugation.is_empty() || !d.advanced_conjugation.is_empty() {
+            let action = row(ui, 42.);
+            if button(
+                ui,
+                rect(action.min, 205., action.height()),
+                "View conjugations",
+                Some(Icon::Pen),
+                Outline,
+            ) {
+                self.open(Dialog::Conjugations);
+            }
+            ui.add_space(20.);
+        }
+        let mut next = None;
+        let mut copied = false;
+        let start = ui.next_widget_position();
+        let w = ui.available_width();
+        let gap = if w > 860. { 26. } else { 16. };
+        let right_width = (w * 0.36).max(282.);
+        let split = !d.kanji.is_empty();
+        let main_width = if split { w - gap - right_width } else { w };
+        let col = |p, width| {
+            UiBuilder::new()
+                .max_rect(rect(p, width, 100.))
+                .layout(egui::Layout::top_down(egui::Align::Min))
+        };
+        let mut main = ui.new_child(col(start, main_width));
+        main.set_width(main_width);
+        heading(&mut main, Icon::Book, "Meanings & examples");
+        let meanings = &d.entry.senses;
+        let extra = word
+            .meanings
+            .iter()
+            .filter(|m| !meanings.iter().any(|s| s.meaning.eq_ignore_ascii_case(m)))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !extra.is_empty()
+            && (matches!(self.page, Page::List(_))
+                || !self.searched.is_empty()
+                || !self.trail.is_empty())
+        {
+            card(&mut main, |ui| {
+                para(
+                    ui,
+                    if matches!(self.page, Page::List(_)) && self.trail.is_empty() {
+                        "List definition"
+                    } else {
+                        "Quick definition"
+                    },
+                    bold(14.),
+                    GREEN,
+                );
+                ui.add_space(4.);
+                para(ui, &extra.join(" · "), font(17.), INK);
+            });
+        }
+        for (i, sense) in meanings.iter().enumerate() {
+            card(&mut main, |ui| {
+                let label = sense.kind();
+                let kind = if label.is_empty() {
+                    if word.kind.is_empty() {
+                        "Meaning"
+                    } else {
+                        &word.kind
+                    }
+                } else {
+                    &label
+                };
+                let bar = row(ui, 25.);
+                let badge = rect(bar.min, 26., 25.);
+                ui.painter().rect_filled(badge, 7, PALE);
+                center(ui, badge.center(), &(i + 1).to_string(), bold(14.), RED);
+                fit(
+                    ui,
+                    rect(bar.min + vec2(36., 0.), bar.width() - 36., 25.),
+                    kind,
+                    bold(15.),
+                    GREEN,
+                );
+                ui.add_space(9.);
+                para(ui, &sense.meaning, font(18.), INK);
+                if !sense.notes.is_empty() {
+                    ui.add_space(5.);
+                    para(ui, &sense.notes.join(" · "), font(14.), MUTED);
+                }
+                for [ja, en, id] in &sense.examples {
+                    ui.add_space(15.);
+                    let start = ui.next_widget_position();
+                    Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 15,
+                            right: 32,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            para(ui, ja, font(18.), INK);
+                            ui.add_space(3.);
+                            para(ui, en, font(15.5), MUTED);
+                        });
+                    let end = ui.next_widget_position();
+                    ui.painter().rect_filled(
+                        rect(start, 3., end.y - start.y),
+                        2,
+                        rgb(238, 177, 151),
+                    );
+                    let copy = rect(
+                        pos2(start.x + ui.available_width() - 29., start.y),
+                        29.,
+                        29.,
+                    );
+                    let resp = hit(ui, copy);
+                    icon(
+                        ui,
+                        Icon::Copy,
+                        copy.center(),
+                        16.,
+                        hover_color(&resp, MUTED, RED),
+                    );
+                    if resp.clicked() {
+                        ui.ctx().copy_text(format!("{ja}\n{en}"));
+                        copied = true;
+                    }
+                    resp.on_hover_text(if id.is_empty() {
+                        "Copy sentence".to_owned()
+                    } else {
+                        format!("Copy sentence\nTatoeba {id}")
+                    });
+                }
+            });
+        }
+        let alternatives = d
+            .entry
+            .forms
+            .iter()
+            .filter(|[t, r]| t != &word.term || r != kana)
+            .collect::<Vec<_>>();
+        if !alternatives.is_empty() {
+            heading(&mut main, Icon::Lists, "Other forms");
+            card(&mut main, |ui| {
+                for [t, r] in alternatives {
+                    let row = row(ui, 73.);
+                    let res = hit(ui, row);
+                    furigana(
+                        ui,
+                        rect(row.min, row.width() - 30., 73.),
+                        t,
+                        r,
+                        22.,
+                        hover_color(&res, INK, RED),
+                        false,
+                    );
+                    icon(
+                        ui,
+                        Icon::Next,
+                        row.right_center() - vec2(9., 0.),
+                        15.,
+                        MUTED,
+                    );
+                    if res.clicked() {
+                        next = d.entry.as_word(t, r);
+                    }
+                }
+            });
+        }
+        let mut height = main.min_rect().height();
+        if split {
+            let mut side = ui.new_child(col(start + vec2(main_width + gap, 0.), right_width));
+            side.set_width(right_width);
+            if !d.kanji.is_empty() {
+                heading(&mut side, Icon::Lists, "Kanji breakdown");
+                card(&mut side, |ui| {
+                    if d.kanji.len() > 1 {
+                        let per_row = (ui.available_width() / 53.).floor().max(1.) as usize;
+                        for (line, chunk) in d.kanji.chunks(per_row).enumerate() {
+                            let r = row(ui, 55.);
+                            for (n, (ch, _)) in chunk.iter().enumerate() {
+                                let idx = line * per_row + n;
+                                let tab = rect(r.min + vec2(53. * n as f32, 0.), 45., 45.);
+                                let resp = hit(ui, tab);
+                                if resp.clicked() {
+                                    state.selected = idx;
+                                }
+                                let active = idx == state.selected;
+                                ui.painter().rect(
+                                    tab,
+                                    8,
+                                    if active { PALE } else { BG },
+                                    Stroke::new(
+                                        1.,
+                                        hover_color(&resp, if active { RED } else { LINE }, RED),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                center(
+                                    ui,
+                                    tab.center(),
+                                    &ch.to_string(),
+                                    jp(24.),
+                                    if active { RED } else { INK },
+                                );
+                            }
+                        }
+                    }
+                    let (ch, k) = &d.kanji[state.selected];
+                    kanji_panel(ui, *ch, k);
+                });
+            }
+            if let Some((ch, k)) = d.kanji.get(state.selected) {
+                if state.selected != state.loaded {
+                    state.related = k.related(&word.term);
+                    state.loaded = state.selected;
+                }
+                if !state.related.is_empty() {
+                    heading(&mut side, Icon::Book, &format!("Words with {ch}"));
+                    card(&mut side, |ui| {
+                        for (n, w) in state.related.iter().enumerate() {
+                            let r = row(ui, 102.);
+                            if n > 0 {
+                                line(ui, r.min, r.right_top());
+                            }
+                            let res = hit(ui, r);
+                            let color = hover_color(&res, INK, RED);
+                            furigana(
+                                ui,
+                                rect(r.min + vec2(0., 4.), r.width() - 22., 67.),
+                                &w.term,
+                                &w.reading,
+                                22.,
+                                color,
+                                false,
+                            );
+                            fit(
+                                ui,
+                                rect(r.min + vec2(0., 71.), r.width() - 22., 27.),
+                                &w.meanings[0],
+                                font(14.5),
+                                MUTED,
+                            );
+                            icon(ui, Icon::Next, r.right_center() - vec2(8., 0.), 15., MUTED);
+                            if res.clicked() {
+                                next = Some(w.clone());
+                            }
+                        }
+                    });
+                }
+            }
+            height = height.max(side.min_rect().height());
+        }
+        ui.add_space(height);
+        if copied {
+            self.notify("Sentence copied");
+        }
+        self.trail.push(state);
+        if let Some(word) = next {
+            self.show_word(word);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
+    use crate::conjugation::groups::{self, Group};
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    ui.spacing_mut().interact_size.y = 32.;
+
+    let d = &state.details;
+    let head = row(ui, 37.);
+    fit(
+        ui,
+        rect(head.min, head.width() - 48., head.height()),
+        &format!("Conjugations · {}", d.word.term),
+        bold(23.),
+        INK,
+    );
+    let close = button(
+        ui,
+        rect(head.right_top() - vec2(36., 0.), 36., 36.),
+        "",
+        Some(Icon::Close),
+        Plain,
+    );
+    ui.add_space(14.);
+
+    let search_row = row(ui, 39.);
+    let search_rect = rect(
+        search_row.min,
+        search_row.width() - 76.,
+        search_row.height(),
+    );
+    let search = edit(
+        ui,
+        search_rect,
+        &format!("conjugation-search-{}", state.id),
+        &mut state.conjugation_query,
+        "Search forms, readings or usage…",
+    );
+    let mut changed = search.changed();
+    if button(
+        ui,
+        rect(
+            search_row.right_top() - vec2(68., 0.),
+            68.,
+            search_row.height(),
+        ),
+        "Clear",
+        None,
+        Outline,
+    ) {
+        changed |= !state.conjugation_query.is_empty();
+        state.conjugation_query.clear();
+        search.request_focus();
+    }
+    ui.add_space(8.);
+
+    let previous = (state.conjugation_variety, state.conjugation_group);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.;
+        ui.columns(2, |columns| {
+            let variety = &mut columns[0];
+            para(variety, "Language variety", bold(14.), MUTED);
+            variety.add_space(4.);
+            egui::ComboBox::from_id_salt("conjugation variety")
+                .selected_text(state.conjugation_variety.map_or("All", Section::name))
+                .width(variety.available_width())
+                .truncate()
+                .show_ui(variety, |ui| {
+                    ui.selectable_value(&mut state.conjugation_variety, None, "All");
+                    for section in Section::ALL {
+                        ui.selectable_value(
+                            &mut state.conjugation_variety,
+                            Some(section),
+                            section.name(),
+                        );
+                    }
+                });
+
+            let selected_variety = state.conjugation_variety;
+            let common_groups = if selected_variety.is_none_or(|section| section == Section::Modern)
+            {
+                d.conjugation
+                    .iter()
+                    .fold(0, |bits, form| bits | groups::common(form.label))
+            } else {
+                0
+            };
+            let available = common_groups
+                | d.advanced_conjugation
+                    .iter()
+                    .filter(|form| selected_variety.is_none_or(|section| form.section == section))
+                    .fold(0, |bits, form| bits | form.groups);
+            if state.conjugation_group & available == 0 {
+                state.conjugation_group = 0;
+            }
+            let selected = Group::OPTIONS
+                .iter()
+                .find(|(group, _)| group.bit() == state.conjugation_group)
+                .map_or("All forms", |(_, label)| *label);
+            let category = &mut columns[1];
+            para(category, "Category", bold(14.), MUTED);
+            category.add_space(4.);
+            egui::ComboBox::from_id_salt("conjugation group")
+                .selected_text(selected)
+                .width(category.available_width())
+                .truncate()
+                .show_ui(category, |ui| {
+                    ui.selectable_value(&mut state.conjugation_group, 0, "All forms");
+                    for (group, label) in Group::OPTIONS {
+                        if available & group.bit() != 0 {
+                            ui.selectable_value(&mut state.conjugation_group, group.bit(), *label);
+                        }
+                    }
+                });
+        });
+    });
+    changed |= previous != (state.conjugation_variety, state.conjugation_group);
+    ui.add_space(12.);
+    line(
+        ui,
+        ui.next_widget_position(),
+        ui.next_widget_position() + vec2(ui.available_width(), 0.),
+    );
+    ui.add_space(10.);
+
+    let group = state.conjugation_group;
+    let variety = state.conjugation_variety;
+    let query = dictionary::normalize(state.conjugation_query.trim());
+    let matching = |value: &str| conjugation_search_matches(value, &query);
+    let mut scroll = ScrollArea::vertical()
+        .id_salt("conjugation forms")
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .max_height((ui.available_height() - 8.).max(50.));
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.);
+    }
+    scroll.show(ui, |ui| {
+        let mut any = false;
+        for form in d.conjugation.iter().filter(|form| {
+            variety.is_none_or(|section| section == Section::Modern)
+                && (group == 0 || groups::common(form.label) & group != 0)
+        }) {
+            let readings = d
+                .conjugation_readings
+                .iter()
+                .find(|row| row.label == form.label)
+                .into_iter()
+                .flat_map(|row| &row.variants)
+                .filter(|v| !form.variants.contains(v))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !matching(form.label)
+                && !matching(Section::Modern.name())
+                && !form.variants.iter().any(|v| matching(v))
+                && !readings.iter().any(|v| matching(v))
+            {
+                continue;
+            }
+            any = true;
+            let mut label = form.label.to_owned();
+            label[0..1].make_ascii_uppercase();
+            conjugation_row(
+                ui,
+                &label,
+                &form.variants.join(" · "),
+                &readings,
+                None,
+                variety.is_none().then_some(Section::Modern),
+            );
+        }
+        for form in d.advanced_conjugation.iter().filter(|form| {
+            variety.is_none_or(|section| form.section == section)
+                && (group == 0 || form.groups & group != 0)
+        }) {
+            let readings = d
+                .advanced_readings
+                .iter()
+                .filter(|row| row.number == form.number && row.spelling != form.spelling)
+                .map(|row| row.spelling.as_str())
+                .collect::<Vec<_>>();
+            if !matching(form.usage)
+                && !matching(&form.spelling)
+                && !matching(form.section.name())
+                && !readings.iter().any(|v| matching(v))
+                && !form.expansion.as_deref().is_some_and(matching)
+            {
+                continue;
+            }
+            any = true;
+            conjugation_row(
+                ui,
+                form.usage,
+                &form.spelling,
+                &readings,
+                form.expansion.as_deref(),
+                variety.is_none().then_some(form.section),
+            );
+        }
+        if !any {
+            para(
+                ui,
+                if query.is_empty() {
+                    "No conjugations match your filters."
+                } else {
+                    "No conjugations match your search."
+                },
+                font(16.),
+                MUTED,
+            );
+        }
+    });
+    close
+}
+
+fn conjugation_search_matches(value: &str, normalized_query: &str) -> bool {
+    use wana_kana::ConvertJapanese;
+    normalized_query.is_empty()
+        || dictionary::normalize(value).contains(normalized_query)
+        || (normalized_query.is_ascii()
+            && value.to_romaji().to_lowercase().contains(normalized_query))
+}
+
+fn conjugation_row(
+    ui: &mut Ui,
+    label: &str,
+    spelling: &str,
+    readings: &[&str],
+    expansion: Option<&str>,
+    variety: Option<Section>,
+) {
+    let width = ui.available_width();
+    let label_width = (width * 0.36).min(220.);
+    let value_width = (width - label_width - 14.).max(1.);
+    let painter = ui.painter();
+    let label = painter.layout(label.to_owned(), bold(14.), MUTED, label_width);
+    let variety = variety
+        .map(|section| painter.layout(section.name().to_owned(), font(12.), MUTED, label_width));
+    let spelling = painter.layout(spelling.to_owned(), jp(19.), INK, value_width);
+    let reading = (!readings.is_empty())
+        .then(|| painter.layout(readings.join(" · "), jp(14.), MUTED, value_width));
+    let expansion =
+        expansion.map(|text| painter.layout(text.to_owned(), jp(14.), MUTED, value_width));
+    let value_height = spelling.size().y
+        + reading.as_ref().map_or(0., |g| g.size().y + 2.)
+        + expansion.as_ref().map_or(0., |g| g.size().y + 2.);
+    let label_height = label.size().y + variety.as_ref().map_or(0., |g| g.size().y + 2.);
+    let area = row(ui, label_height.max(value_height) + 14.);
+    let label_bottom = label.size().y;
+    ui.painter().galley(area.min + vec2(0., 6.), label, MUTED);
+    if let Some(variety) = variety {
+        ui.painter()
+            .galley(area.min + vec2(0., 8. + label_bottom), variety, MUTED);
+    }
+    let mut pos = area.min + vec2(label_width + 14., 5.);
+    let spelling_height = spelling.size().y;
+    ui.painter().galley(pos, spelling, INK);
+    pos.y += spelling_height + 2.;
+    if let Some(reading) = reading {
+        let height = reading.size().y;
+        ui.painter().galley(pos, reading, MUTED);
+        pos.y += height + 2.;
+    }
+    if let Some(expansion) = expansion {
+        ui.painter().galley(pos, expansion, MUTED);
+    }
+    line(ui, area.left_bottom(), area.right_bottom());
+}
+fn heading(ui: &mut Ui, i: Icon, label: &str) {
+    let r = row(ui, 31.);
+    icon(ui, i, r.left_center() + vec2(11., 0.), 20., RED);
+    text(ui, r.left_center() + vec2(30., 0.), label, bold(20.), INK);
+    ui.add_space(12.);
+}
+fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(WHITE)
+        .stroke(Stroke::new(1., LINE))
+        .corner_radius(13)
+        .inner_margin(19)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui);
+        });
+    ui.add_space(15.);
+}
+fn para(ui: &mut Ui, value: &str, f: FontId, c: Color32) {
+    let galley = ui
+        .painter()
+        .layout(value.to_owned(), f, c, ui.available_width());
+    let r = row(ui, galley.size().y);
+    ui.painter().galley(r.min, galley, c);
+}
+fn key_value(ui: &mut Ui, label: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    let galley = ui
+        .painter()
+        .layout(value.to_owned(), font(16.), INK, ui.available_width() - 90.);
+    let r = row(ui, galley.size().y.max(24.) + 7.);
+    text(ui, r.min + vec2(0., 15.), label, bold(14.), MUTED);
+    ui.painter().galley(r.min + vec2(90., 3.), galley, INK);
+}
+fn kanji_panel(ui: &mut Ui, ch: char, k: &Kanji) {
+    let r = row(ui, 69.);
+    let tile = rect(r.min, 60., 60.);
+    ui.painter().rect_filled(tile, 10, rgb(236, 241, 245));
+    center(ui, tile.center(), &ch.to_string(), jp(35.), INK);
+    let p = r.min + vec2(74., 0.);
+    let radical = k
+        .radical
+        .and_then(|n| char::from_u32(0x2f00 + n as u32 - 1));
+    let info = match radical {
+        Some(c) => format!("{} strokes   ·   Radical {c}", k.strokes),
+        None => format!("{} strokes", k.strokes),
+    };
+    fit(
+        ui,
+        rect(p, r.width() - 74., 30.),
+        &k.meanings
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "),
+        bold(17.),
+        INK,
+    );
+    fit(
+        ui,
+        rect(p + vec2(0., 29.), r.width() - 74., 27.),
+        &info,
+        font(14.),
+        MUTED,
+    );
+    let y = ui.next_widget_position();
+    line(ui, y, y + vec2(ui.available_width(), 0.));
+    ui.add_space(9.);
+    key_value(ui, "On’yomi", &k.on.join("、"));
+    key_value(ui, "Kun’yomi", &k.kun.join("、"));
+}
