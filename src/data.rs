@@ -138,6 +138,8 @@ pub struct Library {
     pub show_romaji: bool,
     #[serde(default = "enabled_by_default")]
     pub animations: bool,
+    #[serde(default)]
+    pub tts_layers: crate::audio::TtsLayers,
 }
 
 fn enabled_by_default() -> bool {
@@ -281,6 +283,7 @@ impl Default for Library {
             answered: 0,
             show_romaji: true,
             animations: true,
+            tts_layers: Default::default(),
         }
     }
 }
@@ -403,9 +406,14 @@ mod tests {
         let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         legacy.as_object_mut().unwrap().remove("show_romaji");
         legacy.as_object_mut().unwrap().remove("animations");
+        legacy.as_object_mut().unwrap().remove("tts_layers");
         fs::write(&p, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(Library::load(&p).unwrap().show_romaji);
         assert!(Library::load(&p).unwrap().animations);
+        assert_eq!(
+            Library::load(&p).unwrap().tts_layers,
+            crate::audio::TtsLayers::Automatic
+        );
         let words = lib.local("komorebi");
         assert_eq!(words[0].term, "木漏れ日");
         assert!(lib.add(1, words[0].clone()));

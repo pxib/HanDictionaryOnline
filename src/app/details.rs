@@ -119,7 +119,9 @@ impl App {
             ui.ctx().request_repaint();
             return true;
         }
-        let audio_label = match &self.pronunciation {
+        let audio_label = match self.pronunciation.as_ref().filter(|pending| {
+            matches!(&pending.utterance, audio::Utterance::Word { term, .. } if term == &word.term)
+        }) {
             Some(pending) if pending.is_playing() => "Playing…",
             Some(_) => "Loading…",
             None => "Pronunciation",
@@ -145,8 +147,11 @@ impl App {
             };
             self.pronunciation = Some(audio::play(
                 self.path.with_file_name("audio-cache"),
-                word.term.clone(),
-                reading.to_owned(),
+                audio::Utterance::Word {
+                    term: word.term.clone(),
+                    reading: reading.to_owned(),
+                },
+                self.library.tts_layers,
                 ui.ctx().clone(),
             ));
             ui.ctx().request_repaint();
@@ -351,7 +356,16 @@ impl App {
                             bottom: 0,
                         })
                         .show(ui, |ui| {
-                            para(ui, ja, font(18.), INK);
+                            let galley = ui.painter().layout(
+                                ja.clone(),
+                                font(18.),
+                                INK,
+                                (ui.available_width() - 34.).max(1.),
+                            );
+                            let r = row(ui, galley.size().y.max(25.));
+                            let speaker = rect(r.min + vec2(galley.size().x + 5., 0.), 28., 25.);
+                            ui.painter().galley(r.min, galley, INK);
+                            self.sentence_speaker(ui, speaker, ja);
                             ui.add_space(3.);
                             para(ui, en, font(15.5), MUTED);
                         });

@@ -410,6 +410,65 @@ fn romaji_setting_persists() {
 }
 
 #[test]
+fn tts_layers_setting_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let path = tmp.path().join("library.json");
+    let mut app = App::new(&ctx, path.clone());
+    app.go(Page::Settings);
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let choice = visible_text(&output, audio::TtsLayers::Automatic.label())
+        .unwrap()
+        .center();
+    click(&ctx, &mut app, choice.x, choice.y);
+    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let choice = visible_text(&output, audio::TtsLayers::EdgeOnly.label())
+        .unwrap()
+        .center();
+    click(&ctx, &mut app, choice.x, choice.y);
+    assert_eq!(app.library.tts_layers, audio::TtsLayers::EdgeOnly);
+    assert_eq!(
+        Library::load(&path).unwrap().tts_layers,
+        audio::TtsLayers::EdgeOnly
+    );
+}
+
+#[test]
+fn example_sentence_speakers_are_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    app.library.tts_layers = audio::TtsLayers::JishoOnly;
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    app.feature = 0;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let sentence = visible_text(&output, data::featured()[0].1).unwrap();
+    click(&ctx, &mut app, sentence.right() + 19., sentence.center().y);
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Sentence playback requires"))
+    );
+    app.toast = None;
+    app.show_word(crate::reference::local_matches("食べる").remove(0));
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let sentence = visible_text(&output, "もっと果物を食べるべきです。").unwrap();
+    click(&ctx, &mut app, sentence.right() + 19., sentence.center().y);
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Sentence playback requires"))
+    );
+    assert!(app.pronunciation.is_none());
+}
+
+#[test]
 fn navigate_and_restore() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();

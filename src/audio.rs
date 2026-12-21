@@ -13,9 +13,65 @@ use std::{
 };
 
 const MAX_RECORDING_BYTES: usize = 2 * 1024 * 1024;
+const EDGE_VOICE: &str = "ja-JP-NanamiNeural";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsLayers {
+    #[default]
+    Automatic,
+    EdgeFirst,
+    EdgeOnly,
+    JishoOnly,
+    WindowsOnly,
+}
+
+impl TtsLayers {
+    pub const ALL: [Self; 5] = [
+        Self::Automatic,
+        Self::EdgeFirst,
+        Self::EdgeOnly,
+        Self::JishoOnly,
+        Self::WindowsOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic (Jisho → Edge → Windows)",
+            Self::EdgeFirst => "Edge first (Edge → Jisho → Windows)",
+            Self::EdgeOnly => "Edge TTS only",
+            Self::JishoOnly => "Jisho recordings only",
+            Self::WindowsOnly => "Windows TTS only (offline)",
+        }
+    }
+
+    fn sources(self) -> &'static [Source] {
+        use Source::*;
+        match self {
+            Self::Automatic => &[Jisho, Edge, Windows],
+            Self::EdgeFirst => &[Edge, Jisho, Windows],
+            Self::EdgeOnly => &[Edge],
+            Self::JishoOnly => &[Jisho],
+            Self::WindowsOnly => &[Windows],
+        }
+    }
+}
+
+enum Source {
+    Jisho,
+    Edge,
+    Windows,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Utterance {
+    Word { term: String, reading: String },
+    Sentence(String),
+}
 
 pub struct Pending {
     pub result: mpsc::Receiver<Result<(), String>>,
+    pub utterance: Utterance,
     playing: Arc<AtomicBool>,
 }
 
@@ -25,12 +81,22 @@ impl Pending {
     }
 }
 
-pub fn play(cache: PathBuf, term: String, reading: String, ctx: egui::Context) -> Pending {
+pub fn play(
+    cache: PathBuf,
+    utterance: Utterance,
+    layers: TtsLayers,
+    ctx: egui::Context,
+) -> Pending {
     let (send, receive) = mpsc::channel();
     let playing = Arc::new(AtomicBool::new(false));
     let flag = playing.clone();
+    let request = utterance.clone();
     thread::spawn(move || {
-        let result = pronounce(&cache, &term, &reading, || {
+        let (term, reading) = match &request {
+            Utterance::Word { term, reading } => (Some(term.as_str()), reading.as_str()),
+            Utterance::Sentence(sentence) => (None, sentence.as_str()),
+        };
+        let result = pronounce(&cache, term, reading, layers, || {
             flag.store(true, Ordering::Relaxed);
             ctx.request_repaint();
         });
@@ -40,6 +106,7 @@ pub fn play(cache: PathBuf, term: String, reading: String, ctx: egui::Context) -
     Pending {
         result: receive,
         playing,
+        utterance,
     }
 }
 
@@ -107,17 +174,37 @@ fn cache_recording(cache: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<(
     Ok(())
 }
 
-fn pronounce(cache: &Path, term: &str, reading: &str, on_playing: impl Fn()) -> Result<(), String> {
-    match play_recording(cache, term, reading, &on_playing) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let reading = reading.trim();
-            if reading.is_empty() {
-                return Err(format!("{error}. No reading for text-to-speech."));
+fn pronounce(
+    cache: &Path,
+    term: Option<&str>,
+    reading: &str,
+    layers: TtsLayers,
+    on_playing: impl Fn(),
+) -> Result<(), String> {
+    let reading = reading.trim();
+    let mut errors = Vec::new();
+    for source in layers.sources() {
+        let result = match source {
+            Source::Jisho => match term {
+                Some(term) => play_recording(cache, term, reading, &on_playing),
+                None => continue,
+            },
+            Source::Edge => play_edge(cache, term, reading, &on_playing),
+            Source::Windows if reading.is_empty() => Err("No reading for Windows TTS".into()),
+            Source::Windows => {
+                on_playing();
+                speak_reading(reading)
             }
-            on_playing();
-            speak_reading(reading)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => errors.push(error),
         }
+    }
+    if errors.is_empty() {
+        Err("Sentence playback requires Edge TTS or Windows TTS".into())
+    } else {
+        Err(errors.join(". "))
     }
 }
 
@@ -129,17 +216,117 @@ fn play_recording(
 ) -> Result<(), String> {
     let reading = if reading.is_empty() { term } else { reading };
     let path = cache_path(cache, term, reading);
-    let cached = read_recording(&path);
+    play_cached(
+        cache,
+        &path,
+        || download_recording(term, reading),
+        on_playing,
+    )
+}
+
+fn play_edge(
+    cache: &Path,
+    term: Option<&str>,
+    reading: &str,
+    on_playing: impl FnOnce(),
+) -> Result<(), String> {
+    if reading.is_empty() {
+        return Err("No reading for Edge TTS".into());
+    }
+    let cache = cache.join("edge").join(EDGE_VOICE);
+    let path = match term {
+        Some(term) => cache_path(&cache, term, reading),
+        None => sentence_cache_path(&cache, reading),
+    };
+    play_cached(&cache, &path, || download_edge(reading), on_playing)
+}
+
+fn sentence_cache_path(cache: &Path, sentence: &str) -> PathBuf {
+    use sha1::{Digest, Sha1};
+    // A fixed-length key keeps long Japanese sentences within Windows filename limits.
+    cache.join(format!(
+        "sentence-{:x}.mp3",
+        Sha1::digest(sentence.as_bytes())
+    ))
+}
+
+fn download_edge(reading: &str) -> Result<Vec<u8>, String> {
+    use msedge_tts::tts::{
+        SpeechConfig,
+        stream::{SynthesizedResponse, tokio_runtime::msedge_tts_split_async},
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Could not start Edge TTS")?;
+    let config = SpeechConfig {
+        voice_name: "Microsoft Server Speech Text to Speech Voice (ja-JP, NanamiNeural)".into(),
+        audio_format: "audio-24khz-48kbitrate-mono-mp3".into(),
+        pitch: 0,
+        rate: 0,
+        volume: 0,
+    };
+    // The client inserts text into SSML, so escape dictionary text as XML data.
+    let reading = reading
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let audio = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let (mut sender, mut receiver) = msedge_tts_split_async()
+                    .await
+                    .map_err(|error| format!("Edge TTS: {error}"))?;
+                sender
+                    .send(&reading, &config)
+                    .await
+                    .map_err(|error| format!("Edge TTS: {error}"))?;
+                let mut audio = Vec::new();
+                while receiver.can_read().await {
+                    match receiver
+                        .read()
+                        .await
+                        .map_err(|error| format!("Edge TTS: {error}"))?
+                    {
+                        Some(SynthesizedResponse::AudioBytes(bytes)) => {
+                            if audio.len() + bytes.len() > MAX_RECORDING_BYTES {
+                                return Err("Edge TTS audio is too large".to_owned());
+                            }
+                            audio.extend_from_slice(&bytes);
+                        }
+                        Some(_) => {}
+                        None => tokio::time::sleep(Duration::from_millis(1)).await,
+                    }
+                }
+                Ok(audio)
+            })
+            .await
+        })
+        .map_err(|_| "Edge TTS timed out")??;
+    if audio.is_empty() {
+        return Err("Edge TTS returned no audio".into());
+    }
+    Ok(audio)
+}
+
+fn play_cached(
+    cache: &Path,
+    path: &Path,
+    download: impl FnOnce() -> Result<Vec<u8>, String>,
+    on_playing: impl FnOnce(),
+) -> Result<(), String> {
+    let cached = read_recording(path);
     let needs_cache = cached.is_none();
     let bytes = match cached {
         Some(bytes) => bytes,
-        None => download_recording(term, reading)?,
+        None => download()?,
     };
     on_playing();
     play_mp3(&bytes)?;
     if needs_cache {
         // A cache write failure must not prevent pronunciation playback.
-        let _ = cache_recording(cache, &path, &bytes);
+        let _ = cache_recording(cache, path, &bytes);
     }
     Ok(())
 }
@@ -280,9 +467,23 @@ mod tests {
     #[cfg(windows)]
     fn live_pronunciation() {
         let cache = tempfile::tempdir().unwrap();
-        pronounce(cache.path(), "猫", "ねこ", || {}).unwrap();
+        pronounce(
+            cache.path(),
+            Some("猫"),
+            "ねこ",
+            TtsLayers::JishoOnly,
+            || {},
+        )
+        .unwrap();
         assert!(read_recording(&cache_path(cache.path(), "猫", "ねこ")).is_some());
-        pronounce(cache.path(), "猫", "ねこ", || {}).unwrap();
+        pronounce(
+            cache.path(),
+            Some("猫"),
+            "ねこ",
+            TtsLayers::JishoOnly,
+            || {},
+        )
+        .unwrap();
     }
 
     #[test]
@@ -292,10 +493,66 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         // This spelling has no dictionary recording; the reading is the
         // Japanese text that must be sent to the speech engine.
-        pronounce(cache.path(), "Kotoba fallback test", "なま", || {}).unwrap();
+        pronounce(
+            cache.path(),
+            Some("Kotoba fallback test"),
+            "なま",
+            TtsLayers::WindowsOnly,
+            || {},
+        )
+        .unwrap();
         assert!(
             read_recording(&cache_path(cache.path(), "Kotoba fallback test", "なま")).is_none()
         );
+    }
+
+    #[test]
+    #[ignore = "requires Edge TTS network access"]
+    fn live_edge_tts() {
+        let audio = download_edge("ねこ").unwrap();
+        assert!(!audio.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Edge TTS network access and an audio device"]
+    #[cfg(windows)]
+    fn live_edge_playback() {
+        let cache = tempfile::tempdir().unwrap();
+        pronounce(cache.path(), Some("猫"), "ねこ", TtsLayers::EdgeOnly, || {}).unwrap();
+        let path = cache_path(&cache.path().join("edge").join(EDGE_VOICE), "猫", "ねこ");
+        assert!(read_recording(&path).is_some());
+        pronounce(cache.path(), Some("猫"), "ねこ", TtsLayers::EdgeOnly, || {}).unwrap();
+    }
+
+    #[test]
+    fn sentence_cache_and_jisho_only() {
+        let cache = tempfile::tempdir().unwrap();
+        let sentence = "さくらんぼは六月か七月に熟す。".repeat(20);
+        let path = sentence_cache_path(cache.path(), &sentence);
+        assert!(path.file_name().unwrap().len() < 100);
+        assert_ne!(path, sentence_cache_path(cache.path(), "別の文"));
+        assert!(
+            pronounce(
+                cache.path(),
+                None,
+                &sentence,
+                TtsLayers::JishoOnly,
+                || panic!("unexpected playback")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Edge TTS network access and an audio device"]
+    #[cfg(windows)]
+    fn live_sentence_playback() {
+        let cache = tempfile::tempdir().unwrap();
+        let sentence = "さくらんぼは六月か七月に熟す。";
+        pronounce(cache.path(), None, sentence, TtsLayers::Automatic, || {}).unwrap();
+        let path = sentence_cache_path(&cache.path().join("edge").join(EDGE_VOICE), sentence);
+        assert!(read_recording(&path).is_some());
+        pronounce(cache.path(), None, sentence, TtsLayers::EdgeOnly, || {}).unwrap();
     }
 
     #[test]

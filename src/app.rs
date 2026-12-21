@@ -121,6 +121,47 @@ impl App {
     fn notify(&mut self, s: impl Into<String>) {
         self.toast = Some((s.into(), Instant::now() + Duration::from_secs(2)));
     }
+    fn sentence_speaker(&mut self, ui: &mut Ui, area: Rect, sentence: &str) {
+        let active = self.pronunciation.as_ref().filter(|pending| {
+            matches!(&pending.utterance, audio::Utterance::Sentence(text) if text == sentence)
+        });
+        let response = hit(ui, area);
+        let label = match active {
+            Some(pending) if pending.is_playing() => "Playing sentence…",
+            Some(_) => "Loading sentence…",
+            None if self.library.tts_layers == audio::TtsLayers::JishoOnly => {
+                "Sentence playback requires Edge TTS or Windows TTS"
+            }
+            None if self.pronunciation.is_some() => "Wait for pronunciation to finish",
+            None => "Play Japanese sentence",
+        };
+        let color = if active.is_some() {
+            RED
+        } else {
+            hover_color(&response, MUTED, RED)
+        };
+        if active.is_some_and(|pending| !pending.is_playing()) && self.library.animations {
+            egui::Spinner::new()
+                .color(color)
+                .paint_at(ui, area.shrink2(vec2(6., 5.)));
+        } else {
+            icon(ui, Icon::Speaker, area.center(), 18., color);
+        }
+        if response.clicked() && self.pronunciation.is_none() {
+            if self.library.tts_layers == audio::TtsLayers::JishoOnly {
+                self.notify(label);
+            } else {
+                self.pronunciation = Some(audio::play(
+                    self.path.with_file_name("audio-cache"),
+                    audio::Utterance::Sentence(sentence.to_owned()),
+                    self.library.tts_layers,
+                    ui.ctx().clone(),
+                ));
+                ui.ctx().request_repaint();
+            }
+        }
+        response.on_hover_text(label);
+    }
     fn go(&mut self, page: Page) {
         self.trail.clear();
         self.page = page;
@@ -463,6 +504,41 @@ impl App {
             set_animations(ui.ctx(), self.library.animations);
             self.save();
         }
+        ui.add_space(16.);
+        let r = row(ui, 128.);
+        panel(ui, r);
+        let p = r.min + vec2(24., 0.);
+        text(ui, p + vec2(0., 27.), "TTS layers", bold(19.), INK);
+        let previous = self.library.tts_layers;
+        ui.scope_builder(
+            UiBuilder::new().max_rect(rect(p + vec2(0., 48.), r.width() - 48., 36.)),
+            |ui| {
+                ui.style_mut().override_font_id = Some(font(16.));
+                ui.spacing_mut().interact_size.y = 30.;
+                egui::ComboBox::from_id_salt("tts layers")
+                    .selected_text(self.library.tts_layers.label())
+                    .width((r.width() - 48.).min(370.))
+                    .show_ui(ui, |ui| {
+                        for layers in audio::TtsLayers::ALL {
+                            ui.selectable_value(
+                                &mut self.library.tts_layers,
+                                layers,
+                                layers.label(),
+                            );
+                        }
+                    });
+            },
+        );
+        if previous != self.library.tts_layers {
+            self.save();
+        }
+        text(
+            ui,
+            p + vec2(0., 102.),
+            "Edge TTS uses an online Japanese neural voice.",
+            font(15.),
+            MUTED,
+        );
     }
     fn banner(&mut self, ui: &mut Ui, margin: f32) {
         let compact = !self.searched.is_empty();
@@ -687,10 +763,21 @@ impl App {
         );
         fit(
             &primary,
-            rect(p + vec2(0., 245.), w - 48., 36.),
+            rect(p + vec2(0., 245.), w - 82., 36.),
             sentence,
             font(20.),
             INK,
+        );
+        let sentence_width = primary
+            .painter()
+            .layout_no_wrap(sentence.to_string(), font(20.), INK)
+            .size()
+            .x
+            .min(w - 82.);
+        self.sentence_speaker(
+            &mut primary,
+            rect(p + vec2(sentence_width + 5., 248.), 29., 30.),
+            sentence,
         );
         fit(
             &primary,
