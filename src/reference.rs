@@ -549,6 +549,77 @@ pub fn local_matches(q: &str) -> Vec<Word> {
     out
 }
 
+/// Dictionary-backed word boundaries in a Japanese sentence, using character offsets.
+pub fn sentence_words(sentence: &str) -> Vec<(std::ops::Range<usize>, Word)> {
+    use wana_kana::IsJapaneseChar;
+    if !available() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut words = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let count = chars[start..]
+            .iter()
+            .take(12)
+            .take_while(|c| c.is_kana() || c.is_kanji() || **c == '々')
+            .count();
+        let mut found = None;
+        for length in (1..=count).rev() {
+            let text: String = chars[start..start + length].iter().collect();
+            let follows_number = start > 0
+                && (chars[start - 1].is_japanese_number() || chars[start - 1].is_ascii_digit());
+            let mut exact = records::<Entry>(&text)
+                .into_iter()
+                .rev()
+                .filter_map(|mut entry| {
+                    let [term, reading] = entry
+                        .forms
+                        .iter()
+                        .find(|[term, reading]| term == &text || reading == &text)?
+                        .clone();
+                    entry.restrict(&term, &reading);
+                    let example_matches = entry
+                        .senses
+                        .iter()
+                        .any(|sense| sense.examples.iter().any(|[ja, _, _]| ja == sentence));
+                    let word = entry.as_word(&term, &reading)?;
+                    Some((example_matches, word))
+                })
+                .max_by_key(|(example_matches, word)| {
+                    let counter = word.pos.iter().any(|pos| pos == "ctr");
+                    let standalone = word.pos.iter().any(|pos| {
+                        !matches!(pos.as_str(), "pref" | "suf" | "n-pref" | "n-suf" | "ctr")
+                    });
+                    (
+                        *example_matches,
+                        length == 1 && word.pos.iter().any(|pos| pos == "prt"),
+                        word.common,
+                        if follows_number { counter } else { standalone },
+                        word.term == text,
+                    )
+                })
+                .map(|(_, word)| word);
+            if exact.is_none() && length >= 2 && chars[start + length - 1].is_kana() {
+                exact = deinflected_matches(&text)
+                    .into_iter()
+                    .find(|word| word.common);
+            }
+            if let Some(word) = exact {
+                found = Some((length, word));
+                break;
+            }
+        }
+        if let Some((length, word)) = found {
+            words.push((start..start + length, word));
+            start += length;
+        } else {
+            start += 1;
+        }
+    }
+    words
+}
+
 /// Resolve inflected queries against the attested dictionary classes.
 pub fn deinflected_matches(query: &str) -> Vec<Word> {
     if !available() {
@@ -741,6 +812,43 @@ impl Details {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sentence_links_resolve_words_and_inflections() {
+        if !available() {
+            return;
+        }
+        let sentence = "猫が魚を食べました。";
+        let words = sentence_words(sentence);
+        assert!(
+            words
+                .iter()
+                .any(|(range, word)| *range == (0..1) && word.term == "猫")
+        );
+        assert!(
+            words
+                .iter()
+                .any(|(range, word)| *range == (1..2) && word.pos.iter().any(|pos| pos == "prt"))
+        );
+        assert!(
+            words
+                .iter()
+                .any(|(range, word)| *range == (4..9) && word.term == "食べる")
+        );
+        assert!(words.iter().all(|(range, _)| range.end <= 9));
+        let words = sentence_words("ありがとう。また、次の日にくるようにします。");
+        assert!(
+            words
+                .iter()
+                .any(|(_, word)| word.term == "日" && word.reading == "ひ")
+        );
+        let words = sentence_words("人は学生です。");
+        assert!(
+            words
+                .iter()
+                .any(|(_, word)| word.term == "人" && word.reading == "ひと")
+        );
+    }
+
     #[test]
     fn entries_and_inflection() {
         let d = Details::new(Word::new("食べる", "たべる", "eat", "Verb"));

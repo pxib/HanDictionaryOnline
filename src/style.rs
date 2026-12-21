@@ -231,7 +231,7 @@ pub fn fit(ui: &Ui, r: Rect, s: &str, mut f: FontId, c: Color32) {
         .text(r.left_center(), Align2::LEFT_CENTER, s, f, c);
 }
 // Match written kana to the reading, leaving furigana over kanji groups.
-fn ruby_parts<'a>(term: &'a str, reading: &str) -> Vec<(&'a str, String)> {
+pub(crate) fn ruby_parts<'a>(term: &'a str, reading: &str) -> Vec<(&'a str, String)> {
     use wana_kana::{ConvertJapanese, IsJapaneseChar};
     let is_kanji = |ch: char| ch.is_kanji() || ch == '\u{3005}';
     if reading.is_empty() || !term.chars().any(is_kanji) || term == reading {

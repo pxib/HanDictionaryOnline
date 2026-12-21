@@ -8,6 +8,7 @@ use std::{
 };
 mod details;
 mod dialogs;
+mod sentence_links;
 mod study;
 #[cfg(test)]
 mod tests;
@@ -66,6 +67,7 @@ pub struct App {
     filter: String,
     trail: Vec<details::WordPage>,
     next_detail_id: u64,
+    sentence_links: sentence_links::SentenceLinks,
 }
 
 impl App {
@@ -108,6 +110,7 @@ impl App {
             filter: String::new(),
             trail: vec![],
             next_detail_id: 0,
+            sentence_links: Default::default(),
         }
     }
     fn save(&mut self) {
@@ -705,7 +708,20 @@ impl App {
         }
         primary.add_space(16.);
         let (word, sentence, translation) = &features[self.feature];
-        let card = row(&mut primary, 341.);
+        let sentence_width = (w - 82.).max(1.);
+        let mut sentence_font = font(20.);
+        let width = primary
+            .painter()
+            .layout_no_wrap(sentence.to_string(), sentence_font.clone(), INK)
+            .size()
+            .x;
+        if width > sentence_width {
+            sentence_font.size = (sentence_font.size * sentence_width / width).max(13.);
+        }
+        let sentence_layout =
+            self.sentence_links
+                .layout(&primary, sentence, sentence_font, sentence_width);
+        let card = row(&mut primary, 305. + sentence_layout.size.y);
         panel(&primary, card);
         let p = card.min + vec2(27., 0.);
         let word_hit = hit(
@@ -762,27 +778,30 @@ impl App {
             bold(14.5),
             MUTED,
         );
-        fit(
-            &primary,
-            rect(p + vec2(0., 245.), w - 82., 36.),
-            sentence,
-            font(20.),
-            INK,
-        );
-        let sentence_width = primary
-            .painter()
-            .layout_no_wrap(sentence.to_string(), font(20.), INK)
-            .size()
-            .x
-            .min(w - 82.);
+        let sentence_area = rect(p + vec2(0., 245.), sentence_width, sentence_layout.size.y);
+        if let Some(word) = self.sentence_links.paint(
+            &mut primary,
+            sentence_area.min,
+            &sentence_layout,
+            sentence_area,
+        ) {
+            self.show_word(word);
+        }
         self.sentence_speaker(
             &mut primary,
-            rect(p + vec2(sentence_width + 5., 248.), 29., 30.),
+            rect(
+                pos2(
+                    p.x + sentence_layout.size.x.min(sentence_width) + 5.,
+                    sentence_area.top() + sentence_layout.first_base_center() - 15.,
+                ),
+                29.,
+                30.,
+            ),
             sentence,
         );
         fit(
             &primary,
-            rect(p + vec2(0., 281.), w - 48., 36.),
+            rect(pos2(p.x, sentence_area.bottom() + 4.), w - 48., 36.),
             translation,
             font(16.),
             MUTED,
@@ -854,6 +873,7 @@ impl App {
         ) {
             self.go(Page::Quiz);
         }
+        ui.add_space((primary.min_rect().bottom() - area.bottom()).max(0.));
         if !self.library.recent.is_empty() {
             ui.add_space(20.);
             let head = row(ui, 32.);

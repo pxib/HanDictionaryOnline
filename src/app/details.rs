@@ -120,6 +120,7 @@ impl App {
                 }
             }
         }
+        let mut next = None;
         let id = Id::unique(("sentences", state.id));
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
         let modal = Modal::new(id)
@@ -143,12 +144,16 @@ impl App {
                         for sentence in &state.sentences {
                             card(ui, |ui| {
                                 let en = sentence.translations.iter().find(|t| t.lang.as_deref() == Some("eng")).unwrap();
-                                let galley = ui.painter().layout(sentence.text.clone(), jp(19.), INK,
+                                let galley = self.sentence_links.layout(ui, &sentence.text, jp(19.),
                                     (ui.available_width() - 64.).max(1.));
-                                let area = row(ui, galley.size().y.max(29.));
-                                ui.painter().galley(area.min, galley, INK);
-                                self.sentence_speaker(ui, rect(area.right_top() - vec2(60., 0.), 28., 29.), &sentence.text);
-                                if button(ui, rect(area.right_top() - vec2(29., 0.), 29., 29.), "", Some(Icon::Copy), Plain) {
+                                let area = row(ui, galley.size.y.max(29.));
+                                let sentence_area = rect(area.min, (area.width() - 64.).max(1.), area.height());
+                                if let Some(word) = self.sentence_links.paint(ui, area.min, &galley, sentence_area) {
+                                    next = Some(word);
+                                }
+                                let action_y = (galley.first_base_center() - 14.5).max(0.);
+                                self.sentence_speaker(ui, rect(area.right_top() - vec2(60., -action_y), 28., 29.), &sentence.text);
+                                if button(ui, rect(area.right_top() - vec2(29., -action_y), 29., 29.), "", Some(Icon::Copy), Plain) {
                                     ctx.copy_text(format!("{}\n{}", sentence.text, en.text));
                                     self.notify("Sentence copied");
                                 }
@@ -178,7 +183,10 @@ impl App {
                 close
             });
         self.trail.push(state);
-        if !modal.inner && !modal.should_close() {
+        if let Some(word) = next {
+            self.show_word(word);
+            ctx.request_repaint();
+        } else if !modal.inner && !modal.should_close() {
             self.dialog = Some(Dialog::Sentences);
         }
     }
@@ -449,7 +457,7 @@ impl App {
                     para(ui, &sense.notes.join(" · "), font(14.), MUTED);
                 }
                 for [ja, en, id] in &sense.examples {
-                    ui.add_space(15.);
+                    ui.add_space(10.);
                     let start = ui.next_widget_position();
                     Frame::new()
                         .inner_margin(egui::Margin {
@@ -459,17 +467,24 @@ impl App {
                             bottom: 0,
                         })
                         .show(ui, |ui| {
-                            let galley = ui.painter().layout(
-                                ja.clone(),
+                            let galley = self.sentence_links.layout(
+                                ui,
+                                ja,
                                 font(18.),
-                                INK,
                                 (ui.available_width() - 34.).max(1.),
                             );
-                            let r = row(ui, galley.size().y.max(25.));
-                            let speaker = rect(r.min + vec2(galley.size().x + 5., 0.), 28., 25.);
-                            ui.painter().galley(r.min, galley, INK);
+                            let r = row(ui, galley.size.y.max(25.));
+                            let action_y = (galley.first_base_center() - 12.5).max(0.);
+                            let speaker =
+                                rect(r.min + vec2(galley.size.x + 5., action_y), 28., 25.);
+                            let sentence_area = rect(r.min, (r.width() - 34.).max(1.), r.height());
+                            if let Some(word) =
+                                self.sentence_links.paint(ui, r.min, &galley, sentence_area)
+                            {
+                                next = Some(word);
+                            }
                             self.sentence_speaker(ui, speaker, ja);
-                            ui.add_space(3.);
+                            ui.add_space(2.);
                             para(ui, en, font(15.5), MUTED);
                         });
                     let end = ui.next_widget_position();

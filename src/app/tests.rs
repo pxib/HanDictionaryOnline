@@ -446,8 +446,30 @@ fn example_sentence_speakers_are_clickable() {
     set_animations(&ctx, false);
     app.feature = 0;
     frame(&ctx, &mut app, 1180, 780, vec![]);
-    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
-    let sentence = visible_text(&output, data::featured()[0].1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sentence = loop {
+        let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        let sentence = visible_text(&output, data::featured()[0].1).unwrap();
+        if output.shapes.iter().any(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let bounds = text.visual_bounding_rect();
+                text.galley.text() == "こも"
+                    && bounds.bottom() <= sentence.top() + 2.
+                    && bounds.left() >= sentence.left() - 2.
+                    && bounds.right() < sentence.right()
+                    && bounds.center().y > sentence.top() - 30.
+            } else {
+                false
+            }
+        }) {
+            break sentence;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Sentence furigana did not appear automatically"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
     click(&ctx, &mut app, sentence.right() + 19., sentence.center().y);
     assert!(
         app.toast
@@ -466,6 +488,44 @@ fn example_sentence_speakers_are_clickable() {
             .is_some_and(|(message, _)| message.contains("Sentence playback requires"))
     );
     assert!(app.pronunciation.is_none());
+}
+
+#[test]
+fn featured_sentence_word_preview_and_navigation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    let mut style = (*ctx.global_style()).clone();
+    style.interaction.tooltip_delay = 0.;
+    style.interaction.show_tooltips_only_when_still = false;
+    ctx.set_global_style(style);
+    app.feature = 0;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let sentence = visible_text(&output, data::featured()[0].1).unwrap();
+    let pointer = pos2(sentence.left() + 10., sentence.center().y);
+    frame(
+        &ctx,
+        &mut app,
+        1180,
+        780,
+        vec![Event::PointerMoved(pointer)],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        if visible_text(&output, "Click to open word page").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Word preview did not appear");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    click(&ctx, &mut app, pointer.x, pointer.y);
+    assert_eq!(app.trail.len(), 1);
+    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&output, "Meanings & examples").is_some());
 }
 
 #[test]
