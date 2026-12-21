@@ -25,6 +25,10 @@ impl App {
             self.conjugation_dialog(ctx);
             return;
         }
+        if matches!(d, Dialog::Sentences) {
+            self.sentences_dialog(ctx);
+            return;
+        }
         let heading = match &d {
             Dialog::Save(_) => "Add to list",
             Dialog::Name(Some(_), _) => "Rename list",
@@ -35,7 +39,7 @@ impl App {
             Dialog::Manual(_, Some(_)) => "Edit word",
             Dialog::About => "About Kotoba",
             Dialog::History => "Search history",
-            Dialog::Conjugations => unreachable!(),
+            Dialog::Conjugations | Dialog::Sentences => unreachable!(),
         };
         let frame = Frame::new().fill(WHITE).inner_margin(26).corner_radius(16);
         let id = Id::unique(heading);
@@ -65,7 +69,7 @@ impl App {
         ui.add_space(15.);
         let max_height = (ctx.content_rect().height() - 255.).clamp(150., 360.);
         match d {
-            Dialog::Conjugations => unreachable!(),
+            Dialog::Conjugations | Dialog::Sentences => unreachable!(),
             Dialog::About => {
                 description(
                     ui,
@@ -73,7 +77,7 @@ impl App {
                 );
                 description(
                     ui,
-                    "Search with Ctrl+K. Only submitted searches go to Jisho.org. The last 30 successful lookups, lists and quiz totals stay on this device.",
+                    "Search with Ctrl+K. Submitted searches go to Jisho.org. View more sentences searches Tatoeba.org. The last 30 successful lookups, lists and quiz totals stay on this device.",
                 );
                 description(
                     ui,

@@ -200,6 +200,22 @@ impl Library {
         Ok(())
     }
     pub fn remember(&mut self, query: &str, words: &[Word]) {
+        // Refresh JLPT metadata in saved vocabulary and other cached searches.
+        for saved in self
+            .lists
+            .iter_mut()
+            .flat_map(|list| &mut list.words)
+            .chain(self.recent.iter_mut().flat_map(|(_, words)| words))
+        {
+            if let Some(level) = words
+                .iter()
+                .filter(|word| word.same(saved) && !word.jlpt.is_empty())
+                .map(|word| &word.jlpt)
+                .max()
+            {
+                saved.jlpt.clone_from(level);
+            }
+        }
         self.recent.retain(|(s, _)| !s.eq_ignore_ascii_case(query));
         self.recent.insert(0, (query.into(), words.to_vec()));
         self.recent.truncate(30);
@@ -372,6 +388,23 @@ pub fn featured() -> Vec<Feature> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_lookup_refreshes_saved_jlpt_labels() {
+        let mut lib = Library::default();
+        let mut old = Word::new("行く", "いく", "My definition", "Verb");
+        old.jlpt = "N1".into();
+        assert!(lib.add(0, old.clone()));
+        lib.remember("go", &[old.clone()]);
+        let mut fresh = Word::new("行く", "いく", "to go", "Verb");
+        fresh.jlpt = "N5".into();
+        lib.remember("行く", &[fresh]);
+        assert_eq!(lib.lists[0].words[0].jlpt, "N5");
+        assert_eq!(lib.lists[0].words[0].meanings, ["My definition"]);
+        assert_eq!(lib.local("go")[0].jlpt, "N5");
+        lib.remember("iku", &[Word::new("行く", "いく", "to go", "Verb")]);
+        assert_eq!(lib.lists[0].words[0].jlpt, "N5");
+    }
+
     #[test]
     fn matching_meanings_come_first() {
         let mut word = Word::new("嵌める", "はめる", "to fit in", "Verb");

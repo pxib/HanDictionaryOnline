@@ -7,6 +7,7 @@ mod dictionary;
 mod quiz;
 mod reference;
 mod style;
+mod tatoeba;
 
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use std::{num::NonZeroU32, sync::Arc, time::Instant};

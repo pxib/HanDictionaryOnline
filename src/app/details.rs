@@ -1,6 +1,7 @@
 use super::*;
 use crate::conjugation::advanced::Section;
 use crate::reference::{Details, Kanji};
+use crate::tatoeba;
 use egui::FontId;
 
 pub(super) struct WordPage {
@@ -12,6 +13,10 @@ pub(super) struct WordPage {
     conjugation_variety: Option<Section>,
     conjugation_group: i32,
     conjugation_query: String,
+    sentences: Vec<tatoeba::Sentence>,
+    sentence_next: Option<String>,
+    sentence_pending: Option<tatoeba::Pending>,
+    sentence_error: bool,
 }
 
 impl App {
@@ -62,6 +67,7 @@ impl App {
 
     pub(super) fn show_word(&mut self, word: Word) {
         let details = Details::new(word);
+        let sentence_next = Some(tatoeba::search_url(&details.word.term));
         let related = details
             .kanji
             .first()
@@ -77,7 +83,104 @@ impl App {
             conjugation_variety: None,
             conjugation_group: 0,
             conjugation_query: String::new(),
+            sentences: Vec::new(),
+            sentence_next,
+            sentence_pending: None,
+            sentence_error: false,
         });
+    }
+
+    pub(super) fn sentences_dialog(&mut self, ctx: &Context) {
+        let Some(mut state) = self.trail.pop() else {
+            return;
+        };
+        if let Some(pending) = &state.sentence_pending {
+            match pending.try_recv() {
+                Ok(Ok(page)) => {
+                    state.sentence_pending = None;
+                    state.sentence_next = page.paging.next;
+                    for sentence in page.data {
+                        if sentence
+                            .translations
+                            .iter()
+                            .any(|t| t.lang.as_deref() == Some("eng"))
+                            && !state.sentences.iter().any(|s| s.id == sentence.id)
+                            && !state.details.entry.senses.iter().any(|sense| {
+                                sense.examples.iter().any(|[ja, _, _]| ja == &sentence.text)
+                            })
+                        {
+                            state.sentences.push(sentence);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => {
+                    state.sentence_pending = None;
+                    state.sentence_error = true;
+                }
+            }
+        }
+        let id = Id::unique(("sentences", state.id));
+        let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
+        let modal = Modal::new(id)
+            .area(Modal::default_area(id).fade_in(self.library.animations))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 92.).clamp(220., 640.));
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                let head = row(ui, 37.);
+                fit(ui, rect(head.min, head.width() - 48., 37.),
+                    &format!("Example sentences · {}", state.details.word.term), bold(23.), INK);
+                let close = button(ui, rect(head.right_top() - vec2(36., 0.), 36., 36.),
+                    "", Some(Icon::Close), Plain);
+                ui.add_space(8.);
+                para(ui, "Japanese with English translations · Tatoeba", font(15.), MUTED);
+                ui.add_space(12.);
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height((ctx.content_rect().height() - 215.).clamp(100., 480.))
+                    .show(ui, |ui| {
+                        for sentence in &state.sentences {
+                            card(ui, |ui| {
+                                let en = sentence.translations.iter().find(|t| t.lang.as_deref() == Some("eng")).unwrap();
+                                let galley = ui.painter().layout(sentence.text.clone(), jp(19.), INK,
+                                    (ui.available_width() - 64.).max(1.));
+                                let area = row(ui, galley.size().y.max(29.));
+                                ui.painter().galley(area.min, galley, INK);
+                                self.sentence_speaker(ui, rect(area.right_top() - vec2(60., 0.), 28., 29.), &sentence.text);
+                                if button(ui, rect(area.right_top() - vec2(29., 0.), 29., 29.), "", Some(Icon::Copy), Plain) {
+                                    ctx.copy_text(format!("{}\n{}", sentence.text, en.text));
+                                    self.notify("Sentence copied");
+                                }
+                                ui.add_space(5.);
+                                para(ui, &en.text, font(16.), MUTED);
+                                ui.add_space(8.);
+                                para(ui, &sentence.credit(), font(12.), MUTED);
+                                para(ui, &en.credit(), font(12.), MUTED);
+                            });
+                        }
+                        if state.sentence_pending.is_some() {
+                            para(ui, "Loading sentences…", font(16.), MUTED);
+                        } else if state.sentence_error {
+                            para(ui, "Could not load sentences from Tatoeba. Check your connection and try again.", font(16.), MUTED);
+                        } else if state.sentences.is_empty() {
+                            para(ui, "No additional sentences found.", font(16.), MUTED);
+                        }
+                        if state.sentence_pending.is_none() && let Some(url) = &state.sentence_next {
+                            ui.add_space(10.);
+                            let area = row(ui, 42.);
+                            if button(ui, area, if state.sentence_error { "Try again" } else { "Load more sentences" }, None, Outline) {
+                                state.sentence_error = false;
+                                state.sentence_pending = Some(tatoeba::fetch(url.clone(), ctx.clone()));
+                            }
+                        }
+                    });
+                close
+            });
+        self.trail.push(state);
+        if !modal.inner && !modal.should_close() {
+            self.dialog = Some(Dialog::Sentences);
+        }
     }
     pub(super) fn word_navigation(&mut self, ui: &mut Ui, margin: f32) -> bool {
         let state = self.trail.pop().expect("word page");
@@ -400,6 +503,24 @@ impl App {
                 }
             });
         }
+        let action = row(&mut main, 42.);
+        if button(
+            &mut main,
+            rect(action.min, action.width().min(230.), 42.),
+            "View more sentences",
+            Some(Icon::Book),
+            Outline,
+        ) {
+            if state.sentences.is_empty()
+                && state.sentence_pending.is_none()
+                && !state.sentence_error
+                && let Some(url) = &state.sentence_next
+            {
+                state.sentence_pending = Some(tatoeba::fetch(url.clone(), ui.ctx().clone()));
+            }
+            self.open(Dialog::Sentences);
+        }
+        main.add_space(20.);
         let alternatives = d
             .entry
             .forms

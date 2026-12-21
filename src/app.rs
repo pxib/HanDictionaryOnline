@@ -37,6 +37,7 @@ enum Dialog {
     About,
     History,
     Conjugations,
+    Sentences,
 }
 
 pub struct App {

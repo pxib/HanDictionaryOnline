@@ -32,6 +32,8 @@ Select **Pronunciation** to hear a word on Windows. Under **Settings → TTS lay
 
 Click the speaker next to a Japanese example sentence to hear the full sentence, including the featured example on the Dictionary page. Sentence playback uses Edge or Windows TTS according to your selected layers. Edge sentence audio is also cached for offline playback.
 
+Select **View more sentences** below the meanings to search [Tatoeba](https://tatoeba.org/) for additional Japanese examples with English translations. The dialog supports loading more results, copying sentence pairs and playing Japanese pronunciation. Each sentence shows its contributor and licence. This lookup sends the displayed Japanese word to Tatoeba only when requested.
+
 Examples, usage notes and conjugations depend on the entry. Select **View conjugations** to open a scrollable, resizable dialog with basic verb and adjective forms, readings, search, and dropdown filters for the language variety (All, Modern, Kansai, Classical or Regional Japanese) and conjugation category. Close it with the close button or Esc. JLPT labels appear when provided by Jisho. Opening a page doesn't send your vocabulary to any service. Your own definitions stay in your lists and continue to be used for quizzes.
 
 ## Data and network

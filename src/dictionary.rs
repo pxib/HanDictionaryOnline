@@ -197,8 +197,11 @@ fn parse(response: Response, query: &str) -> Vec<Word> {
                 inflection: None,
                 jlpt: entry
                     .jlpt
-                    .first()
-                    .map(|s| s.trim_start_matches("jlpt-").to_uppercase())
+                    .iter()
+                    .filter_map(|tag| tag.strip_prefix("jlpt-"))
+                    .filter(|level| matches!(*level, "n1" | "n2" | "n3" | "n4" | "n5"))
+                    .max()
+                    .map(str::to_ascii_uppercase)
                     .unwrap_or_default(),
             })
         })
@@ -340,6 +343,30 @@ pub fn search(query: String, ctx: egui::Context) -> Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jlpt_uses_easiest_available_level() {
+        for (tags, expected) in [
+            (vec!["jlpt-n1", "jlpt-n5"], "N5"),
+            (vec!["jlpt-n5", "jlpt-n1"], "N5"),
+            (vec!["jlpt-n2", "jlpt-n3"], "N3"),
+            (vec!["jlpt-n4"], "N4"),
+            (vec!["unknown", "jlpt-n9", "jlpt-n2"], "N2"),
+            (vec!["unknown"], ""),
+            (vec![], ""),
+        ] {
+            let response = serde_json::json!({"data": [{
+                "jlpt": tags,
+                "japanese": [{"word": "行く", "reading": "いく"}],
+                "senses": [{
+                    "english_definitions": ["to go"],
+                    "parts_of_speech": ["Godan verb - Iku/Yuku special class"]
+                }]
+            }]});
+            let words = parse(serde_json::from_value(response).unwrap(), "行く");
+            assert_eq!(words[0].jlpt, expected);
+        }
+    }
+
     #[test]
     fn kana_and_malformed_entries() {
         let entries=parse(serde_json::from_str(r#"{"data":[{"japanese":[{"reading":"もしもし"}],"senses":[{"parts_of_speech":["Expression"],"english_definitions":["hello"]}]},{"japanese":[],"senses":[]}]}"#).unwrap(), "もしもし");
