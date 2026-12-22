@@ -786,7 +786,7 @@ impl App {
         }
         let sentence_layout =
             self.sentence_links
-                .layout(&primary, sentence, sentence_font, sentence_width);
+                .layout(&primary, sentence, sentence_font, sentence_width, Some(word));
         let card = row(&mut primary, 305. + sentence_layout.size.y);
         panel(&primary, card);
         let p = card.min + vec2(27., 0.);

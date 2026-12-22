@@ -77,6 +77,7 @@ fn conjugations_open_search_and_close() {
     let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
     assert!(visible_text(&output, "Dictionary form").is_some());
     assert!(visible_text(&output, "食べます").is_some());
+    assert!(visible_text(&output, "tabemasu").is_some());
     output.textures_delta.clear();
     let resize_id =
         Id::unique(("conjugation dialog size", app.trail[0].id)).with("__resize_corner");

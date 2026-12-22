@@ -583,16 +583,21 @@ impl App {
         );
         ui.add_space(12.);
         let progress = row(ui, 6.);
+        let target = quiz.index as f32 / n.max(1) as f32;
+        let duration = if quiz.index == 0 || ui.ctx().global_style().animation_time == 0. {
+            0.
+        } else {
+            0.3
+        };
+        // The quiz scroll area's ID changes with each question.
+        let fraction =
+            ui.ctx()
+                .animate_value_with_time(Id::unique("quiz progress"), target, duration);
         ui.painter().rect_filled(progress, 3, LINE);
-        ui.painter().rect_filled(
-            rect(
-                progress.min,
-                progress.width() * quiz.index as f32 / n as f32,
-                6.,
-            ),
-            3,
-            RED,
-        );
+        if fraction > 0. {
+            ui.painter()
+                .rect_filled(rect(progress.min, progress.width() * fraction, 6.), 3, RED);
+        }
         ui.add_space(22.);
         if quiz.index == n {
             let score = quiz.score();

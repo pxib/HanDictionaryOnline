@@ -159,7 +159,8 @@ pub fn levels(reading: &str, accent: usize) -> Vec<bool> {
 #[derive(Default)]
 pub struct Contour {
     runs: Vec<Run>,
-    ruby_lines: Option<(f32, f32)>,
+    ink_lines: Option<(bool, f32, f32)>,
+    final_drop_length: Option<f32>,
 }
 
 struct Run {
@@ -245,7 +246,16 @@ impl Contour {
     pub fn with_ruby_clearance(ink: Rect, size: f32) -> Self {
         let padding = ruby_vertical_clearance(size);
         Self {
-            ruby_lines: Some((ink.top() - padding, ink.bottom() + padding)),
+            ink_lines: Some((true, ink.top() - padding, ink.bottom() + padding)),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_kana_clearance(ink: Rect, size: f32) -> Self {
+        let padding = ruby_vertical_clearance(size * 0.43);
+        Self {
+            ink_lines: Some((false, ink.top() - padding, ink.bottom() + padding)),
+            final_drop_length: Some(size * 0.15),
             ..Self::default()
         }
     }
@@ -268,8 +278,9 @@ impl Contour {
         if glyphs.is_empty() {
             return;
         }
-        let (upper_y, lower_y) = if let Some(lines) = self.ruby_lines.filter(|_| ruby) {
-            lines
+        let ink_lines = self.ink_lines.filter(|(is_ruby, _, _)| *is_ruby == ruby);
+        let (upper_y, lower_y) = if let Some((_, upper, lower)) = ink_lines {
+            (upper, lower)
         } else {
             (
                 origin.y - SPACE / 2.,
@@ -295,7 +306,7 @@ impl Contour {
         let run = self.runs.last_mut().unwrap();
         run.cell_right = cell.end;
         for (glyph, &level) in glyphs.iter().zip(levels) {
-            let bounds = if ruby && self.ruby_lines.is_some() {
+            let bounds = if ink_lines.is_some() {
                 glyph_bounds(glyph)
             } else {
                 glyph.logical_rect()
@@ -321,16 +332,12 @@ impl Contour {
                 let previous = index.checked_sub(1).and_then(|i| runs.get(i));
                 let next = runs.get(index + 1);
                 // The lower ruby line and upper kana line can meet in the
-                // gap between the two text sizes. Align only consecutive
-                // low-ruby/high-kana edges within that local gap.
+                // gap between the two text sizes. Keep the kana's upper
+                // line aligned with the ruby's lower line at either edge.
                 let touching_ruby = if run.ruby {
                     None
                 } else {
-                    previous
-                        .filter(|r| r.ruby && !r.spans.last().unwrap().2 && run.spans[0].2)
-                        .or_else(|| {
-                            next.filter(|r| r.ruby && !r.spans[0].2 && run.spans.last().unwrap().2)
-                        })
+                    previous.filter(|r| r.ruby).or_else(|| next.filter(|r| r.ruby))
                 };
                 let upper_y = touching_ruby.map_or(run.upper_y, |r| r.lower_y);
                 for (i, &(left, right, high)) in run.spans.iter().enumerate() {
@@ -434,6 +441,13 @@ impl Contour {
                     );
                 } else if final_drop {
                     // Retain the word-final drop cue for accented final morae.
+                    let run = runs.last().unwrap();
+                    let length = if run.ruby {
+                        run.lower_y - y
+                    } else {
+                        self.final_drop_length.unwrap_or(3.)
+                    }
+                    .max(GRADIENT_HALF);
                     colored_line(
                         painter,
                         b,
@@ -441,10 +455,10 @@ impl Contour {
                         vec![
                             (0., HIGH.lerp_to_gamma(LOW, 0.5)),
                             (GRADIENT_HALF, LOW),
-                            (3., LOW),
+                            (length, LOW),
                         ],
                     );
-                    cap(painter, b + egui::vec2(0., 3.), LOW);
+                    cap(painter, b + egui::vec2(0., length), LOW);
                 }
                 i += 1;
             }

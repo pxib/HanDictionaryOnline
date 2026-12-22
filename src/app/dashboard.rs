@@ -295,15 +295,21 @@ impl App {
                 MUTED,
             );
             for (index, pinned) in self.library.sentences.iter().enumerate() {
-                let r = row(ui, 64.);
-                panel(ui, r);
-                fit(
+                let layout = self.sentence_links.layout(
                     ui,
-                    rect(r.min + vec2(18., 0.), r.width() - 260., 64.),
                     &pinned.example.ja,
                     jp(18.),
-                    INK,
+                    (ui.available_width() - 260.).max(1.),
+                    Some(&pinned.word),
                 );
+                let r = row(ui, (layout.size.y + 20.).max(64.));
+                panel(ui, r);
+                let area = rect(
+                    r.left_center() + vec2(18., -layout.size.y / 2.),
+                    (r.width() - 260.).max(1.),
+                    layout.size.y,
+                );
+                self.sentence_links.paint_prompt(ui, &layout, area);
                 if button(
                     ui,
                     rect(r.right_center() - vec2(225., 18.), 108., 36.),

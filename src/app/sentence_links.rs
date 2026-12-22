@@ -6,6 +6,7 @@ struct SentenceWord {
     range: Range<usize>,
     word: Word,
     ruby: Vec<(Range<usize>, String)>,
+    roman: String,
 }
 
 type Words = Vec<SentenceWord>;
@@ -13,7 +14,7 @@ type Words = Vec<SentenceWord>;
 const RUBY_SIZE: f32 = 13.;
 
 fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
-    use crate::conjugation::{self, advanced};
+    use crate::conjugation;
     use wana_kana::IsJapaneseChar;
 
     if !surface.chars().any(|ch| ch.is_kanji() || ch == '々') {
@@ -22,27 +23,7 @@ fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
     let reading = if surface == word.term {
         Some(word.reading.clone())
     } else {
-        let classes = word.classes(&word.term);
-        let reading_classes = classes & word.classes(&word.reading);
-        let readings = conjugation::forms(&word.reading, reading_classes);
-        let basic = conjugation::forms(&word.term, classes)
-            .iter()
-            .find_map(|form| {
-                let index = form
-                    .variants
-                    .iter()
-                    .position(|variant| variant == surface)?;
-                let read = readings.iter().find(|read| read.label == form.label)?;
-                read.variants.get(index).cloned()
-            });
-        basic.or_else(|| {
-            let forms = advanced::forms(&word.term, classes, word.transitive());
-            let form = forms.iter().find(|form| form.spelling == surface)?;
-            advanced::forms(&word.reading, reading_classes, word.transitive())
-                .into_iter()
-                .find(|read| read.number == form.number)
-                .map(|read| read.spelling)
-        })
+        crate::reference::conjugated_reading(surface, word)
     };
 
     let mut offset = 0;
@@ -88,18 +69,274 @@ fn lookup(sentence: &str) -> Words {
                 .skip(range.start)
                 .take(range.len())
                 .collect();
-            let ruby = sentence_ruby(&surface, &word)
+            let ruby = sentence_ruby(&surface, &word);
+            let roman = sentence_word_romaji(&surface, &word, &ruby);
+            let ruby = ruby
                 .into_iter()
                 .map(|(part, reading)| (range.start + part.start..range.start + part.end, reading))
                 .collect();
-            SentenceWord { range, word, ruby }
+            SentenceWord {
+                range,
+                word,
+                ruby,
+                roman,
+            }
         })
         .collect()
+}
+
+fn sentence_word_romaji(surface: &str, word: &Word, ruby: &[(Range<usize>, String)]) -> String {
+    use wana_kana::ConvertJapanese;
+    if word.pos.iter().any(|pos| pos == "prt") {
+        match surface {
+            "は" => return "wa".into(),
+            "へ" => return "e".into(),
+            "を" => return "o".into(),
+            _ => {}
+        }
+    }
+    let chars: Vec<_> = surface.chars().collect();
+    let mut reading = String::new();
+    let mut cursor = 0;
+    for (range, kana) in ruby {
+        reading.extend(&chars[cursor..range.start]);
+        reading.push_str(kana);
+        cursor = range.end;
+    }
+    reading.extend(&chars[cursor..]);
+    if word.inflection.is_some()
+        && surface.ends_with("ないでください")
+        && let Some(base) = reading.strip_suffix("ください")
+    {
+        return format!("{} kudasai", base.to_romaji());
+    }
+    // The dictionary also lists complete copula/question combinations.
+    if let Some(base) = surface.strip_suffix(['か', 'ね', 'よ'])
+        && matches!(
+            base,
+            "です"
+                | "でした"
+                | "でしょう"
+                | "だ"
+                | "だった"
+                | "だろう"
+                | "ます"
+                | "ました"
+                | "ません"
+        )
+    {
+        return format!(
+            "{} {}",
+            base.to_romaji(),
+            surface.chars().last().unwrap().to_string().to_romaji()
+        );
+    }
+    // Adverbial forms such as 元気に and 一緒に retain a separate に
+    // in romaji even if they are linked as one dictionary entry.
+    if let (Some(base), Some(base_reading)) =
+        (surface.strip_suffix('に'), reading.strip_suffix('に'))
+        && crate::reference::local_matches(base).iter().any(|root| {
+            root.term == base
+                && root.reading == base_reading
+                && root
+                    .pos
+                    .iter()
+                    .any(|pos| matches!(pos.as_str(), "adj-na" | "n" | "pn"))
+        })
+    {
+        return format!(
+            "{} ni",
+            crate::reference::segmented_romaji(base, base_reading)
+        );
+    }
+    crate::reference::segmented_romaji(surface, &reading)
+}
+
+fn romaji_job(
+    sentence: &str,
+    words: &[SentenceWord],
+    highlights: &[Range<usize>],
+    width: f32,
+    size: f32,
+) -> egui::text::LayoutJob {
+    use wana_kana::ConvertJapanese;
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    let format = egui::TextFormat::simple(font(size), MUTED);
+    let chars: Vec<_> = sentence.chars().collect();
+    let mut cursor = 0;
+    let mut append = |value: &str, range: Range<usize>| {
+        if value.is_empty() {
+            return;
+        }
+        let needs_space = job
+            .text
+            .ends_with(|c: char| !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（'))
+            && value.starts_with(|c: char| {
+                c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（')
+            });
+        if needs_space {
+            job.append(" ", 0., format.clone());
+        }
+        let mut style = format.clone();
+        if highlights
+            .iter()
+            .any(|focus| focus.start < range.end && range.start < focus.end)
+        {
+            style.color = RED;
+            style.background = PALE;
+        }
+        job.append(value, 0., style);
+    };
+    for word in words {
+        if cursor < word.range.start {
+            let gap: String = chars[cursor..word.range.start].iter().collect();
+            append(&gap.to_romaji(), cursor..word.range.start);
+        }
+        append(&word.roman, word.range.clone());
+        cursor = word.range.end;
+    }
+    if cursor < chars.len() {
+        let gap: String = chars[cursor..].iter().collect();
+        append(&gap.to_romaji(), cursor..chars.len());
+    }
+    job
+}
+
+fn focus_ranges(sentence: &str, words: Option<&Words>, focus: &Word) -> Vec<Range<usize>> {
+    use wana_kana::IsJapaneseChar;
+
+    let mut ranges: Vec<_> = words
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.word.same(focus)
+                // A kana spelling can resolve to a different written form of
+                // the same word (e.g. あなた to 貴方 instead of 貴女).
+                || (entry.word.reading == focus.reading
+                    && !focus.reading.is_empty()
+                    && sentence
+                        .chars()
+                        .skip(entry.range.start)
+                        .take(entry.range.len())
+                        .eq(focus.reading.chars())
+                    && (focus.pos.is_empty()
+                        || entry.word.pos.iter().any(|pos| focus.pos.contains(pos))))
+        })
+        .map(|entry| entry.range.clone())
+        .collect();
+    if focus.term.is_empty() {
+        return ranges;
+    }
+    let kanji = |ch: char| ch.is_kanji() || ch == '々';
+    for (byte, term) in sentence.match_indices(&focus.term) {
+        let left = &sentence[..byte];
+        let right = &sentence[byte + term.len()..];
+        let start = left.chars().count();
+        let end = start + term.chars().count();
+        if (term.starts_with(kanji) && left.ends_with(kanji))
+            || (term.ends_with(kanji) && right.starts_with(kanji))
+            || words.into_iter().flatten().any(|entry| {
+                entry.range.start < start && start < entry.range.end
+                    || entry.range.start < end && end < entry.range.end
+            })
+        {
+            continue;
+        }
+        ranges.push(start..end);
+    }
+    ranges
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_highlights_repeated_words_and_inflections() {
+        let cat = Word::new("猫", "ねこ", "cat", "Noun");
+        assert_eq!(
+            focus_ranges("猫と猫が子猫を見た。", None, &cat),
+            vec![0..1, 2..3]
+        );
+        let eat = Word::new("食べる", "たべる", "eat", "Verb");
+        let sentence = "魚を食べました。";
+        let words = vec![SentenceWord {
+            range: 2..7,
+            word: eat.clone(),
+            ruby: vec![(2..3, "た".into())],
+            roman: "tabemashita".into(),
+        }];
+        let mut links = SentenceLinks::default();
+        links.cache.insert(sentence.into(), words);
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = links.layout(ui, sentence, font(18.), 600., Some(&eat));
+            let job = &layout.rows[0].galley.job;
+            let highlighted: String = job
+                .sections
+                .iter()
+                .filter(|section| section.format.background == PALE)
+                .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+                .collect();
+            assert_eq!(highlighted, "食べました");
+            let prompt = links.layout(ui, sentence, font(18.), 600., None);
+            assert!(
+                prompt.rows[0]
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .all(|section| section.format.background != PALE)
+            );
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
+    fn kana_example_highlights_kanji_headword_and_romaji() {
+        let focus = crate::reference::local_matches("貴女")
+            .into_iter()
+            .find(|word| word.reading == "あなた")
+            .unwrap();
+        let sentence = "毎晩十分な睡眠をとれば、あなたはずっと気分がよくなるだろう。";
+        let words = lookup(sentence);
+        let mut links = SentenceLinks::default();
+        links.cache.insert(sentence.into(), words);
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = links.layout(ui, sentence, font(18.), 600., Some(&focus));
+            let highlighted: String = layout
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    let job = &row.galley.job;
+                    job.sections
+                        .iter()
+                        .filter(|section| section.format.background == PALE)
+                        .map(|section| {
+                            &job.text[section.byte_range.start.0..section.byte_range.end.0]
+                        })
+                })
+                .collect();
+            assert_eq!(highlighted, "あなた");
+            let (_, roman) = layout.roman.unwrap();
+            let highlighted: String = roman
+                .job
+                .sections
+                .iter()
+                .filter(|section| section.format.background == PALE)
+                .map(|section| {
+                    &roman.job.text[section.byte_range.start.0..section.byte_range.end.0]
+                })
+                .collect();
+            assert_eq!(highlighted, "anata");
+        })
+        .textures_delta
+        .clear();
+    }
 
     #[test]
     fn dictation_accepts_mixed_ruby_and_original_text() {
@@ -136,6 +373,185 @@ mod tests {
     }
 
     #[test]
+    fn sentence_romaji_extended_boundaries() {
+        assert!(crate::reference::available());
+        let mut failures = Vec::new();
+        for (sentence, expected) in [
+            ("質問に対する答え。", "shitsumon ni taisuru kotae."),
+            ("質問に対して答える。", "shitsumon ni taishite kotaeru."),
+            ("車がよく通る。", "kuruma ga yoku tooru."),
+            (
+                "荷物を預かってもらえますか。",
+                "nimotsu o azukatte moraemasu ka.",
+            ),
+            (
+                "荷物を預かってももらえますか。",
+                "nimotsu o azukatte mo moraemasu ka.",
+            ),
+            ("手伝ってくれますか。", "tetsudatte kuremasu ka."),
+            ("教えていただけますか。", "oshiete itadakemasu ka."),
+            ("見てもいいですか。", "mite mo ii desu ka."),
+            ("食べてみたい。", "tabete mitai."),
+            ("読んでおいてください。", "yonde oite kudasai."),
+            ("忘れてしまった。", "wasurete shimatta."),
+            ("使ってみてください。", "tsukatte mite kudasai."),
+            ("駅まで歩いていく。", "eki made aruite iku."),
+            ("明日はもう来ない。", "ashita wa mou konai."),
+            ("猫がすぐ逃げた。", "neko ga sugu nigeta."),
+            ("私はいつも忙しい。", "watashi wa itsumo isogashii."),
+            ("友達とよく話す。", "tomodachi to yoku hanasu."),
+            ("雨が降っていた。", "ame ga futte ita."),
+            ("彼女は笑っている。", "kanojo wa waratte iru."),
+            ("日本について調べる。", "nihon ni tsuite shiraberu."),
+            ("仕事によって違う。", "shigoto ni yotte chigau."),
+            ("母のために作る。", "haha no tame ni tsukuru."),
+            ("仕事をすることができる。", "shigoto o suru koto ga dekiru."),
+            ("行かなければならない。", "ikanakereba naranai."),
+            ("ここから始める。", "koko kara hajimeru."),
+            ("車で帰る。", "kuruma de kaeru."),
+            ("車があまり通らない。", "kuruma ga amari tooranai."),
+            ("少し待ってください。", "sukoshi matte kudasai."),
+            ("忘れないでください。", "wasurenaide kudasai."),
+            ("雑誌を貸してあげる。", "zasshi o kashite ageru."),
+            ("窓を開けておく。", "mado o akete oku."),
+            ("もう食べてしまいました。", "mou tabete shimaimashita."),
+            ("電話してくれてありがとう。", "denwa shite kurete arigatou."),
+            ("説明してもらいました。", "setsumei shite moraimashita."),
+            ("明日に向けて準備する。", "ashita ni mukete junbi suru."),
+            ("健康のために歩く。", "kenkou no tame ni aruku."),
+            ("学校ではよく走る。", "gakkou de wa yoku hashiru."),
+            ("犬がいつも吠える。", "inu ga itsumo hoeru."),
+            ("桃を食べる。", "momo o taberu."),
+            ("我欲を捨てる。", "gayoku o suteru."),
+            ("もうすぐ着く。", "mou sugu tsuku."),
+            ("一緒に行きましょうか。", "issho ni ikimashou ka."),
+        ] {
+            let words = lookup(sentence);
+            let job = romaji_job(sentence, &words, &[], 600., 14.);
+            if job.text != expected {
+                failures.push(format!(
+                    "{sentence}: {} != {expected}; {:?}",
+                    job.text,
+                    words
+                        .iter()
+                        .map(|w| (&w.word.term, &w.roman, w.word.inflection.is_some()))
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn sentence_romaji_particle_boundaries() {
+        assert!(crate::reference::available());
+        for (sentence, expected) in [
+            (
+                "学校生活は楽しい思い出のひとつになるだろう。",
+                "gakkou seikatsu wa tanoshii omoide no hitotsu ni naru darou.",
+            ),
+            ("先生になる。", "sensei ni naru."),
+            ("元気になった。", "genki ni natta."),
+            ("学校に行く。", "gakkou ni iku."),
+            ("学校へ行く。", "gakkou e iku."),
+            ("新聞を読む。", "shinbun o yomu."),
+            ("猫がいる。", "neko ga iru."),
+            ("時間がある。", "jikan ga aru."),
+            ("家にいる。", "ie ni iru."),
+            ("ここにある。", "koko ni aru."),
+            ("魚を食べる。", "sakana o taberu."),
+            ("友達と話す。", "tomodachi to hanasu."),
+            ("一緒に寝る。", "issho ni neru."),
+            ("静かにする。", "shizuka ni suru."),
+            ("先生になりたい。", "sensei ni naritai."),
+            ("猫がいない。", "neko ga inai."),
+            ("家にいた。", "ie ni ita."),
+            ("友達といる。", "tomodachi to iru."),
+            ("学校にいく。", "gakkou ni iku."),
+            ("猫はいる。", "neko wa iru."),
+            ("猫もいる。", "neko mo iru."),
+            ("学校の近くにある。", "gakkou no chikaku ni aru."),
+            ("猫に似ている。", "neko ni nite iru."),
+            ("はいる。", "hairu."),
+            ("にる。", "niru."),
+            ("本当にありがとう。", "hontou ni arigatou."),
+        ] {
+            let words = lookup(sentence);
+            let job = romaji_job(sentence, &words, &[], 600., 14.);
+            assert_eq!(job.text, expected, "{sentence}");
+        }
+    }
+
+    #[test]
+    fn example_romaji_uses_inflected_readings_and_respects_setting() {
+        if !crate::reference::available() {
+            return;
+        }
+        let sentence = "猫が魚を食べました。";
+        let eat = Word::new("食べる", "たべる", "eat", "Verb");
+        let mut links = SentenceLinks::default();
+        links.cache.insert(sentence.into(), lookup(sentence));
+        let ctx = Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = links.layout(ui, sentence, font(18.), 600., Some(&eat));
+            let (_, roman) = layout.roman.unwrap();
+            assert_eq!(roman.text(), "neko ga sakana o tabemashita.");
+            assert!(roman.job.sections.iter().any(|section| {
+                section.format.background == PALE
+                    && &roman.job.text[section.byte_range.start.0..section.byte_range.end.0]
+                        == "tabemashita"
+            }));
+            assert!(
+                links
+                    .layout(ui, sentence, font(18.), 600., None)
+                    .roman
+                    .is_none()
+            );
+            set_show_romaji(ui.ctx(), false);
+            assert!(
+                links
+                    .layout(ui, sentence, font(18.), 600., Some(&eat))
+                    .roman
+                    .is_none()
+            );
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
+    fn topic_particle_is_highlighted_and_pronounced_wa() {
+        if !crate::reference::available() {
+            return;
+        }
+        let focus = crate::reference::local_matches("は")
+            .into_iter()
+            .find(|word| word.pos.iter().any(|pos| pos == "prt"))
+            .unwrap();
+        for (sentence, expected, occurrences) in [
+            ("あの犬はしっぽが短い。", "ano inu wa shippo ga mijikai.", 1),
+            ("私ははしを使う。", "watashi wa hashi o tsukau.", 1),
+            (
+                "かぜには大食、熱には小食。",
+                "kaze ni wa taishoku, netsu ni wa shoushoku.",
+                2,
+            ),
+        ] {
+            let words = lookup(sentence);
+            let highlights = focus_ranges(sentence, Some(&words), &focus);
+            let job = romaji_job(sentence, &words, &highlights, 600., 14.);
+            assert_eq!(job.text, expected);
+            let highlighted: Vec<_> = job
+                .sections
+                .iter()
+                .filter(|section| section.format.background == PALE)
+                .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+                .collect();
+            assert_eq!(highlighted, vec!["wa"; occurrences]);
+        }
+    }
+
+    #[test]
     fn ruby_layout_reserves_collision_free_space_and_compact_height() {
         let ctx = Context::default();
         let mut links = SentenceLinks::default();
@@ -144,11 +560,13 @@ mod tests {
             return;
         }
         links.cache.insert(sentence.into(), lookup(sentence));
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = setup(ui.ctx());
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let layout = links.layout(ui, sentence, font(18.), 600.);
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = links.layout(ui, sentence, font(18.), 600., None);
             assert_eq!(layout.rows.len(), 1);
             let row = &layout.rows[0];
             assert!(row.ruby.len() >= 4);
@@ -175,7 +593,7 @@ mod tests {
                     .iter()
                     .all(|(_, ruby)| ruby.job.sections[0].format.font_id.size == RUBY_SIZE)
             );
-            let wrapped = links.layout(ui, sentence, font(18.), 95.);
+            let wrapped = links.layout(ui, sentence, font(18.), 95., None);
             assert!(wrapped.rows.len() > 1);
             assert_eq!(
                 wrapped
@@ -196,7 +614,9 @@ mod tests {
                         .all(|(x, ruby)| *x >= 0. && x + ruby.size().x <= 95.)
                 );
             }
-        });
+        })
+        .textures_delta
+        .clear();
     }
 }
 
@@ -209,6 +629,7 @@ pub(super) struct SentenceLinks {
 pub(super) struct SentenceLayout {
     sentence: String,
     rows: Vec<SentenceRow>,
+    roman: Option<(f32, std::sync::Arc<Galley>)>,
     pub size: egui::Vec2,
 }
 
@@ -229,6 +650,7 @@ impl SentenceLayout {
 
 struct Part<'a> {
     text: &'a str,
+    highlighted: bool,
     width: f32,
     padding: f32,
     ruby: Option<std::sync::Arc<Galley>>,
@@ -248,7 +670,12 @@ fn layout_row(
     let mut ruby = Vec::new();
     let mut ruby_height = pending_ruby_height;
     for part in parts {
-        job.append(part.text, trailing + part.padding, format.clone());
+        let mut format = format.clone();
+        if part.highlighted {
+            format.color = RED;
+            format.background = PALE;
+        }
+        job.append(part.text, trailing + part.padding, format);
         if let Some(reading) = &part.ruby {
             ruby.push((x + (part.width - reading.size().x) / 2., reading.clone()));
             ruby_height = ruby_height.max(reading.size().y + 1.);
@@ -347,9 +774,12 @@ impl SentenceLinks {
         sentence: &str,
         base_font: FontId,
         width: f32,
+        focus: Option<&Word>,
     ) -> SentenceLayout {
         self.poll();
         use wana_kana::IsJapaneseChar;
+        let words = self.cache.get(sentence);
+        let highlights = focus.map_or_else(Vec::new, |word| focus_ranges(sentence, words, word));
         let annotations = self
             .cache
             .get(sentence)
@@ -424,6 +854,9 @@ impl SentenceLinks {
             } else {
                 parts.push(Part {
                     text,
+                    highlighted: highlights
+                        .iter()
+                        .any(|range| range.start < end && index < range.end),
                     width: part_width,
                     padding: (part_width - base_width) / 2.,
                     ruby,
@@ -448,9 +881,40 @@ impl SentenceLinks {
             size.x = size.x.max(row_size.x);
             size.y += row_size.y;
         }
+        let show_romaji = ui.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("show_romaji"))
+                .unwrap_or(true)
+        });
+        let roman = if focus.is_some() && show_romaji {
+            let job = words
+                .map(|words| {
+                    romaji_job(
+                        sentence,
+                        words,
+                        &highlights,
+                        width,
+                        (base_font.size * 0.7).max(12.),
+                    )
+                })
+                .or_else(|| {
+                    (!crate::reference::available()
+                        && !sentence.chars().any(|ch| ch.is_kanji() || ch == '々'))
+                    .then(|| romaji_job(sentence, &[], &[], width, (base_font.size * 0.7).max(12.)))
+                });
+            job.filter(|job| job.text != sentence && !job.text.trim().is_empty())
+                .map(|job| {
+                    let galley = ui.painter().layout_job(job);
+                    let y = size.y + 3.;
+                    size.y = y + galley.size().y;
+                    (y, galley)
+                })
+        } else {
+            None
+        };
         SentenceLayout {
             sentence: sentence.to_owned(),
             rows,
+            roman,
             size,
         }
     }
@@ -491,6 +955,9 @@ impl SentenceLinks {
                     RED,
                 );
             }
+        }
+        if let Some((y, roman)) = &layout.roman {
+            painter.galley(origin + vec2(0., *y), roman.clone(), MUTED);
         }
         let sentence = &layout.sentence;
         let Some(words) = self.cache.get(sentence) else {

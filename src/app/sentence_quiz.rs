@@ -201,7 +201,7 @@ pub(super) fn show(
                     ),
                     Skill::Comprehension => {
                         if ex.readings {
-                            let layout = links.layout(ui, ja, jp(26.), ui.available_width());
+                            let layout = links.layout(ui, ja, jp(26.), ui.available_width(), None);
                             let area = row(ui, layout.size.y);
                             links.paint_prompt(ui, &layout, area);
                         } else {
@@ -239,7 +239,13 @@ pub(super) fn show(
                     tiles(ui, ex);
                 }
             } else {
-                let layout = links.layout(ui, &ex.example.ja, jp(24.), ui.available_width());
+                let layout = links.layout(
+                    ui,
+                    &ex.example.ja,
+                    jp(24.),
+                    ui.available_width(),
+                    Some(&q.word),
+                );
                 let r = row(ui, layout.size.y);
                 if let Some(word) = links.paint(ui, r.min, &layout, r) {
                     action = Action::Open(Box::new(word));

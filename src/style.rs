@@ -353,7 +353,9 @@ pub fn furigana(
         .then(|| crate::pitch::accent(term, reading))
         .flatten();
     let pitch = accent.map(|accent| crate::pitch::levels(&rendered_reading, accent));
-    let padded_ruby = mode == FuriganaLayout::Headword && pitch.is_some();
+    let headword = mode != FuriganaLayout::Left;
+    let padded_ruby = headword && pitch.is_some();
+    let kana_only = pitch.is_some() && parts.iter().all(|(_, ruby)| ruby.is_empty());
     let final_drop = accent.is_some_and(|accent| {
         accent > 0 && accent == crate::pitch::mora_count(&rendered_reading.to_hiragana())
     });
@@ -394,7 +396,7 @@ pub fn furigana(
             .iter()
             .enumerate()
             .map(|(index, (base, ruby))| {
-                let base = painter.layout_no_wrap((*base).to_owned(), jp(size), color);
+                let mut base = painter.layout_no_wrap((*base).to_owned(), jp(size), color);
                 let mut ruby = painter.layout_no_wrap(ruby.clone(), jp(size * 0.43), RED);
                 let has_ruby = !ruby.text().is_empty();
                 let end = offset
@@ -407,8 +409,19 @@ pub fn furigana(
                 {
                     ruby = crate::pitch::space_ruby(&painter, ruby, levels, size * 0.43);
                 }
+                if kana_only
+                    && let Some(levels) = pitch.as_ref().and_then(|levels| levels.get(offset..end))
+                {
+                    base = crate::pitch::space_ruby(&painter, base, levels, size * 0.43);
+                }
                 offset = end;
                 let mut width = base.size().x.max(ruby.size().x);
+                if kana_only {
+                    let ink = base.mesh_bounds;
+                    let padding = clearance + 1.;
+                    width = width.max(2. * (ink.right() + padding) - base.size().x);
+                    width = width.max(base.size().x - 2. * (ink.left() - padding));
+                }
                 if padded_ruby && has_ruby && final_drop && index + 1 == parts.len() {
                     // The final drop sits just inside the right end of the cell.
                     width =
@@ -505,7 +518,7 @@ pub fn furigana(
         .fold(Rect::NOTHING, |bounds, (_, r, _)| {
             bounds.union(r.mesh_bounds)
         });
-    let ruby_top = if mode == FuriganaLayout::Headword && ruby_ink.is_positive() {
+    let ruby_top = if headword && ruby_ink.is_positive() {
         let base_ink_top = galleys
             .iter()
             .filter(|(_, r, _)| !r.text().is_empty())
@@ -523,6 +536,11 @@ pub fn furigana(
             ruby_ink.translate(vec2(0., ruby_top)),
             size * scale * 0.43,
         )
+    } else if kana_only {
+        let ink = galleys.iter().fold(Rect::NOTHING, |bounds, (b, _, _)| {
+            bounds.union(b.mesh_bounds)
+        });
+        crate::pitch::Contour::with_kana_clearance(ink.translate(vec2(0., base_top)), size * scale)
     } else {
         crate::pitch::Contour::default()
     };
@@ -586,7 +604,10 @@ fn headword_pitch_clearance_scales_with_furigana() {
     });
     initial.textures_delta.clear();
     set_show_romaji(&ctx, false);
-    for size in [47., 24.] {
+    for (mode, size) in [FuriganaLayout::Headword, FuriganaLayout::Centered]
+        .into_iter()
+        .flat_map(|mode| [47., 24.].map(|size| (mode, size)))
+    {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             furigana(
                 ui,
@@ -595,7 +616,7 @@ fn headword_pitch_clearance_scales_with_furigana() {
                 "ねこ",
                 size,
                 INK,
-                FuriganaLayout::Headword,
+                mode,
             );
         });
         output.textures_delta.clear();
@@ -650,6 +671,127 @@ fn headword_pitch_clearance_scales_with_furigana() {
         assert!(transition - left - 0.6 >= target - 0.5);
         assert!(right - transition - 0.6 >= target - 0.5);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn kana_pitch_contour_follows_visible_glyphs() {
+    let ctx = Context::default();
+    let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = setup(ui.ctx());
+    });
+    initial.textures_delta.clear();
+    let size = 44.;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        furigana(
+            ui,
+            rect(pos2(20., 20.), 400., 110.),
+            "こんにちは",
+            "こんにちは",
+            size,
+            INK,
+            FuriganaLayout::Centered,
+        );
+    });
+    output.textures_delta.clear();
+    let kana = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == "こんにちは" => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    let ink = kana.galley.mesh_bounds.translate(kana.pos.to_vec2());
+    let paths: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Path(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    let lower = paths[0].points[0].y;
+    let upper = paths[1].points[0].y;
+    let clearance = kana.galley.job.sections[0].format.font_id.size * 0.43 * (3.5 / 20.);
+    assert!((ink.top() - upper - 0.6 - clearance).abs() < 0.1);
+    assert!((lower - ink.bottom() - 0.6 - clearance).abs() < 0.1);
+    let drop = paths[2];
+    assert!(drop.points.iter().all(|p| p.x == drop.points[0].x));
+    assert!(drop.points.last().unwrap().y - drop.points[0].y > 5.);
+}
+
+#[cfg(test)]
+#[test]
+fn final_ruby_pitch_drop_reaches_lower_line() {
+    let ctx = Context::default();
+    let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = setup(ui.ctx());
+    });
+    initial.textures_delta.clear();
+    for size in [24., 47.] {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            furigana(
+                ui,
+                rect(pos2(20., 20.), 400., 120.),
+                "明日",
+                "あした",
+                size,
+                INK,
+                FuriganaLayout::Centered,
+            );
+        });
+        output.textures_delta.clear();
+        let paths: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Path(path) => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths.len(), 3);
+        let drop = paths[2];
+        assert!(drop.points.iter().all(|point| point.x == drop.points[0].x));
+        assert_eq!(drop.points[0], *paths[1].points.last().unwrap());
+        assert!((drop.points.last().unwrap().y - paths[0].points[0].y).abs() < 0.1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_pitch_contour_aligns_high_kana_with_low_ruby() {
+    let ctx = Context::default();
+    let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = setup(ui.ctx());
+    });
+    initial.textures_delta.clear();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        furigana(
+            ui,
+            rect(pos2(20., 20.), 400., 120.),
+            "楽しい",
+            "たのしい",
+            36.,
+            INK,
+            FuriganaLayout::Headword,
+        );
+    });
+    output.textures_delta.clear();
+    let lines: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Path(path) if path.points.iter().all(|point| point.y == path.points[0].y) => {
+                Some(path.points[0].y)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], lines[2]);
+    assert!(lines[1] < lines[0]);
+    assert!(lines[3] > lines[2]);
 }
 
 #[cfg(test)]

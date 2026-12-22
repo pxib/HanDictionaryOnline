@@ -188,7 +188,7 @@ impl App {
                             card(ui, |ui| {
                                 let en = sentence.translations.iter().find(|t| t.lang.as_deref() == Some("eng")).unwrap();
                                 let galley = self.sentence_links.layout(ui, &sentence.text, jp(19.),
-                                    (ui.available_width() - 96.).max(1.));
+                                    (ui.available_width() - 96.).max(1.), Some(&state.details.word));
                                 let area = row(ui, galley.size.y.max(29.));
                                 let sentence_area = rect(area.min, (area.width() - 96.).max(1.), area.height());
                                 if let Some(word) = self.sentence_links.paint(ui, area.min, &galley, sentence_area) {
@@ -517,6 +517,7 @@ impl App {
                                 ja,
                                 font(18.),
                                 (ui.available_width() - 34.).max(1.),
+                                Some(word),
                             );
                             let r = row(ui, galley.size.y.max(25.));
                             let action_y = (galley.first_base_center() - 12.5).max(0.);
@@ -861,7 +862,6 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
                 .find(|row| row.label == form.label)
                 .into_iter()
                 .flat_map(|row| &row.variants)
-                .filter(|v| !form.variants.contains(v))
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             if !matching(form.label)
@@ -877,7 +877,7 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             conjugation_row(
                 ui,
                 &label,
-                &form.variants.join(" · "),
+                &form.variants.iter().map(String::as_str).collect::<Vec<_>>(),
                 &readings,
                 None,
                 variety.is_none().then_some(Section::Modern),
@@ -890,7 +890,7 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             let readings = d
                 .advanced_readings
                 .iter()
-                .filter(|row| row.number == form.number && row.spelling != form.spelling)
+                .filter(|row| row.number == form.number)
                 .map(|row| row.spelling.as_str())
                 .collect::<Vec<_>>();
             if !matching(form.usage)
@@ -905,7 +905,7 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             conjugation_row(
                 ui,
                 form.usage,
-                &form.spelling,
+                &[&form.spelling],
                 &readings,
                 form.expansion.as_deref(),
                 variety.is_none().then_some(form.section),
@@ -938,11 +938,12 @@ fn conjugation_search_matches(value: &str, normalized_query: &str) -> bool {
 fn conjugation_row(
     ui: &mut Ui,
     label: &str,
-    spelling: &str,
+    spellings: &[&str],
     readings: &[&str],
     expansion: Option<&str>,
     variety: Option<Section>,
 ) {
+    use wana_kana::{ConvertJapanese, IsJapaneseChar};
     let width = ui.available_width();
     let label_width = (width * 0.36).min(220.);
     let value_width = (width - label_width - 14.).max(1.);
@@ -950,13 +951,38 @@ fn conjugation_row(
     let label = painter.layout(label.to_owned(), bold(14.), MUTED, label_width);
     let variety = variety
         .map(|section| painter.layout(section.name().to_owned(), font(12.), MUTED, label_width));
-    let spelling = painter.layout(spelling.to_owned(), jp(19.), INK, value_width);
+    let spelling = painter.layout(spellings.join(" · "), jp(19.), INK, value_width);
+    let show_romaji = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("show_romaji"))
+            .unwrap_or(true)
+    });
+    let mut roman = Vec::new();
+    if show_romaji {
+        for value in spellings
+            .iter()
+            .chain(readings)
+            .filter(|value| value.chars().all(|c| c.is_kana() || c.is_whitespace()))
+        {
+            let value = value.to_romaji();
+            if !roman.contains(&value) {
+                roman.push(value);
+            }
+        }
+    }
+    let roman = (!roman.is_empty())
+        .then(|| painter.layout(roman.join(" · "), font(14.), MUTED, value_width));
+    let readings: Vec<_> = readings
+        .iter()
+        .copied()
+        .filter(|value| !spellings.contains(value))
+        .collect();
     let reading = (!readings.is_empty())
         .then(|| painter.layout(readings.join(" · "), jp(14.), MUTED, value_width));
     let expansion =
         expansion.map(|text| painter.layout(text.to_owned(), jp(14.), MUTED, value_width));
     let value_height = spelling.size().y
         + reading.as_ref().map_or(0., |g| g.size().y + 2.)
+        + roman.as_ref().map_or(0., |g| g.size().y + 2.)
         + expansion.as_ref().map_or(0., |g| g.size().y + 2.);
     let label_height = label.size().y + variety.as_ref().map_or(0., |g| g.size().y + 2.);
     let area = row(ui, label_height.max(value_height) + 14.);
@@ -973,6 +999,11 @@ fn conjugation_row(
     if let Some(reading) = reading {
         let height = reading.size().y;
         ui.painter().galley(pos, reading, MUTED);
+        pos.y += height + 2.;
+    }
+    if let Some(roman) = roman {
+        let height = roman.size().y;
+        ui.painter().galley(pos, roman, MUTED);
         pos.y += height + 2.;
     }
     if let Some(expansion) = expansion {

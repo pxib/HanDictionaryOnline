@@ -209,6 +209,17 @@ pub(crate) fn find(term: &str, reading: &str, meaning: &str) -> Option<Entry> {
 pub fn segmented_romaji(term: &str, reading: &str) -> String {
     use wana_kana::IsJapaneseChar;
 
+    // The final は in these fixed greetings retains its particle pronunciation.
+    match (term, reading) {
+        ("こんにちは" | "今日は", "こんにちは") | ("こんにちは", "") => {
+            return "konnichiwa".into();
+        }
+        ("こんばんは" | "今晩は", "こんばんは") | ("こんばんは", "") => {
+            return "konbanwa".into();
+        }
+        _ => {}
+    }
+
     let chunks: Vec<_> = reading
         .split(|c: char| c.is_whitespace() || c == '・')
         .filter(|s| !s.is_empty())
@@ -224,6 +235,39 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
     if !available() || !(3..=24).contains(&count) || !term.chars().all(|c| c.is_japanese()) {
         return reading.to_romaji();
     }
+    // Expressions beginning with a written particle before a kanji verb
+    // (に対する, に関する, による in kanji) also occur as headwords.
+    let mut chars = term.chars();
+    if let Some(particle) = chars.next()
+        && matches!(
+            particle,
+            'に' | 'を' | 'が' | 'は' | 'へ' | 'と' | 'で' | 'の' | 'も'
+        )
+        && chars.as_str().starts_with(|c: char| c.is_kanji())
+        && let Some(rest) = reading.strip_prefix(particle)
+        && (records::<Entry>(term).iter().any(|entry| {
+            entry
+                .forms
+                .iter()
+                .any(|[written, sound]| written == term && sound == reading)
+                && entry.senses.iter().any(|sense| {
+                    sense
+                        .pos
+                        .iter()
+                        .any(|pos| matches!(pos.as_str(), "exp" | "prt"))
+                })
+        }) || sentence_exact(chars.as_str(), "", false).is_some_and(|word| {
+            word.reading == rest && word.pos.iter().any(|pos| pos.starts_with('v'))
+        }))
+    {
+        let roman = match particle {
+            'は' => "wa".into(),
+            'へ' => "e".into(),
+            'を' => "o".into(),
+            _ => particle.to_string().to_romaji(),
+        };
+        return format!("{roman} {}", segmented_romaji(chars.as_str(), rest));
+    }
     let mut segmenter = RomajiSegmenter::default();
     segmenter
         .split(term, &reading.to_hiragana(), true)
@@ -234,6 +278,7 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
 struct RomajiCandidate {
     reading: String,
     cost: usize,
+    roman: Option<String>,
 }
 
 type Segmentation = (usize, Vec<String>);
@@ -313,8 +358,48 @@ impl<'a> RomajiSegmenter<'a> {
                     candidates.push(RomajiCandidate {
                         reading: reading.to_hiragana(),
                         cost,
+                        roman: None,
                     });
                 }
+            }
+        }
+        // Inflected verbs and adjectives are often absent as standalone
+        // dictionary entries. Use the same verified forms as dictionary search.
+        if length >= 2 && term.ends_with(|c: char| c.is_kana()) {
+            for word in deinflected_matches(term)
+                .into_iter()
+                .filter(|word| word.common)
+            {
+                let Some(reading) = conjugated_reading(term, &word) else {
+                    continue;
+                };
+                let reading = reading.to_hiragana();
+                let roman = if word.classes(&word.term) & Class::SuruNoun.bit() != 0 {
+                    let root = word.reading.to_hiragana();
+                    reading
+                        .strip_prefix(&root)
+                        .filter(|tail| !tail.is_empty())
+                        .map(|tail| format!("{} {}", root.to_romaji(), tail.to_romaji()))
+                } else {
+                    None
+                };
+                candidates.push(RomajiCandidate {
+                    reading,
+                    // Inflected expressions with an internal particle should
+                    // still compete with their constituent words.
+                    cost: if word.term.char_indices().any(|(index, c)| {
+                        matches!(c, 'が' | 'を' | 'に' | 'は' | 'と' | 'で' | 'の' | 'へ')
+                            && word.term[..index].chars().any(|c| c.is_kanji())
+                            && word.term[index + c.len_utf8()..]
+                                .chars()
+                                .any(|c| c.is_kanji())
+                    }) {
+                        16
+                    } else {
+                        5
+                    },
+                    roman,
+                });
             }
         }
         candidates
@@ -352,6 +437,7 @@ impl<'a> RomajiSegmenter<'a> {
                 candidates.push(RomajiCandidate {
                     reading: prefix.to_owned(),
                     cost: 1,
+                    roman: None,
                 });
             }
             if !first
@@ -369,6 +455,7 @@ impl<'a> RomajiSegmenter<'a> {
                 candidates.push(RomajiCandidate {
                     reading: prefix.to_owned(),
                     cost: 3,
+                    roman: None,
                 });
             }
             for candidate in candidates {
@@ -395,7 +482,9 @@ impl<'a> RomajiSegmenter<'a> {
                     (true, "は") => "wa".to_owned(),
                     (true, "へ") => "e".to_owned(),
                     (true, "を") => "o".to_owned(),
-                    _ => candidate.reading.to_romaji(),
+                    _ => candidate
+                        .roman
+                        .unwrap_or_else(|| candidate.reading.to_romaji()),
                 };
                 tail.insert(0, roman);
                 best = Some((total, tail));
@@ -420,8 +509,12 @@ fn romaji_lexical_spacing() {
         ("食べる", "たべる", "taberu"),
         ("木漏れ日", "こもれび", "komorebi"),
         ("ありがとう", "ありがとう", "arigatou"),
-        ("こんにちは", "こんにちは", "konnichiha"),
+        ("こんにちは", "こんにちは", "konnichiwa"),
+        ("こんばんは", "こんばんは", "konbanwa"),
         ("気を付ける", "きをつける", "ki o tsukeru"),
+        ("に対する", "にたいする", "ni taisuru"),
+        ("に対して", "にたいして", "ni taishite"),
+        ("に関する", "にかんする", "ni kansuru"),
         (
             "おはようございます",
             "おはようございます",
@@ -508,6 +601,17 @@ fn romaji_preserves_lexical_words_and_mixed_expressions() {
             "nihongo o benkyou suru",
         ),
         ("食べました", "たべました", "tabemashita"),
+        (
+            "魚を食べました",
+            "さかなをたべました",
+            "sakana o tabemashita",
+        ),
+        ("学校へ行った", "がっこうへいった", "gakkou e itta"),
+        (
+            "日本語を勉強しました",
+            "にほんごをべんきょうしました",
+            "nihongo o benkyou shimashita",
+        ),
     ] {
         assert_eq!(segmented_romaji(term, reading), expected, "{term}");
     }
@@ -557,6 +661,119 @@ pub fn local_matches(q: &str) -> Vec<Word> {
     out
 }
 
+fn sentence_exact(text: &str, sentence: &str, follows_number: bool) -> Option<Word> {
+    use wana_kana::IsJapaneseChar;
+    let length = text.chars().count();
+    let mut entries = records::<Entry>(text);
+    if length >= 2 && text.chars().all(|c| c.is_kana()) {
+        let reading = text.to_hiragana();
+        for key in records::<Vec<String>>(&format!("@{reading}"))
+            .into_iter()
+            .flatten()
+        {
+            if key != text {
+                entries.extend(records::<Entry>(&key));
+            }
+        }
+    }
+    entries
+        .into_iter()
+        .rev()
+        .filter_map(|mut entry| {
+            let [term, reading] = entry
+                .forms
+                .iter()
+                .find(|[term, reading]| term == text || reading == text)?
+                .clone();
+            entry.restrict(&term, &reading);
+            let example_matches = entry
+                .senses
+                .iter()
+                .any(|sense| sense.examples.iter().any(|[ja, _, _]| ja == sentence));
+            let word = entry.as_word(&term, &reading)?;
+            Some((example_matches, word))
+        })
+        .max_by_key(|(example_matches, word)| {
+            let counter = word.pos.iter().any(|pos| pos == "ctr");
+            let standalone = word
+                .pos
+                .iter()
+                .any(|pos| !matches!(pos.as_str(), "pref" | "suf" | "n-pref" | "n-suf" | "ctr"));
+            (
+                *example_matches,
+                length == 1 && word.pos.iter().any(|pos| pos == "prt"),
+                word.common,
+                if follows_number { counter } else { standalone },
+                word.term == text,
+            )
+        })
+        .map(|(_, word)| word)
+}
+
+fn sentence_inflected(text: &str) -> Option<Word> {
+    deinflected_matches(text)
+        .into_iter()
+        .find(|word| word.common)
+}
+
+// Split a productive construction at a verified basic verb form. The
+// remaining kana must begin with an attested auxiliary or grammatical word.
+fn sentence_construction_prefix(chars: &[char], length: usize, word: &Word) -> Option<usize> {
+    let text: String = chars.iter().collect();
+    for count in (2..length).rev() {
+        if !matches!(chars[count - 1], 'て' | 'で' | 'ば') {
+            continue;
+        }
+        let prefix: String = chars[..count].iter().collect();
+        let rest = &text[prefix.len()..];
+        let auxiliary = rest
+            .strip_prefix('も')
+            .filter(|_| !rest.starts_with("もら"))
+            .unwrap_or(rest);
+        // These are productive continuations of te-forms and conditionals.
+        let stems = [
+            "もら",
+            "いただ",
+            "くださ",
+            "くれ",
+            "あげ",
+            "しま",
+            "み",
+            "い",
+            "お",
+            "ある",
+            "あっ",
+            "よ",
+            "なら",
+            "なり",
+            "ほし",
+        ];
+        if stems.iter().any(|stem| auxiliary.starts_with(stem))
+            && deinflected_matches(&prefix).iter().any(|base| {
+                base.common
+                    && base.inflection.as_ref().is_some_and(|inflection| {
+                        inflection.analyses.iter().any(|analysis| {
+                            analysis.label.ends_with("Te-form")
+                                || analysis.label.ends_with("Conditional")
+                        })
+                    })
+            })
+        {
+            return Some(count);
+        }
+    }
+    if word.inflection.is_some() {
+        [&word.term, &word.reading].into_iter().find_map(|base| {
+            let rest = text.strip_prefix(base)?;
+            ((rest.starts_with("ことが") || rest.starts_with("です"))
+                && base.chars().count() < length)
+                .then_some(base.chars().count())
+        })
+    } else {
+        None
+    }
+}
+
 /// Dictionary-backed word boundaries in a Japanese sentence, using character offsets.
 pub fn sentence_words(sentence: &str) -> Vec<(std::ops::Range<usize>, Word)> {
     use wana_kana::IsJapaneseChar;
@@ -564,7 +781,7 @@ pub fn sentence_words(sentence: &str) -> Vec<(std::ops::Range<usize>, Word)> {
         return Vec::new();
     }
     let chars: Vec<char> = sentence.chars().collect();
-    let mut words = Vec::new();
+    let mut words: Vec<(std::ops::Range<usize>, Word)> = Vec::new();
     let mut start = 0;
     while start < chars.len() {
         let count = chars[start..]
@@ -575,45 +792,94 @@ pub fn sentence_words(sentence: &str) -> Vec<(std::ops::Range<usize>, Word)> {
         let mut found = None;
         for length in (1..=count).rev() {
             let text: String = chars[start..start + length].iter().collect();
+            // These combinations contain a separate topic particle even when
+            // the dictionary also lists the whole expression.
+            if matches!(
+                text.as_str(),
+                "には" | "では" | "とは" | "へは" | "からは" | "までは" | "よりは"
+            ) {
+                continue;
+            }
             let follows_number = start > 0
                 && (chars[start - 1].is_japanese_number() || chars[start - 1].is_ascii_digit());
-            let mut exact = records::<Entry>(&text)
-                .into_iter()
-                .rev()
-                .filter_map(|mut entry| {
-                    let [term, reading] = entry
-                        .forms
-                        .iter()
-                        .find(|[term, reading]| term == &text || reading == &text)?
-                        .clone();
-                    entry.restrict(&term, &reading);
-                    let example_matches = entry
-                        .senses
-                        .iter()
-                        .any(|sense| sense.examples.iter().any(|[ja, _, _]| ja == sentence));
-                    let word = entry.as_word(&term, &reading)?;
-                    Some((example_matches, word))
-                })
-                .max_by_key(|(example_matches, word)| {
-                    let counter = word.pos.iter().any(|pos| pos == "ctr");
-                    let standalone = word.pos.iter().any(|pos| {
-                        !matches!(pos.as_str(), "pref" | "suf" | "n-pref" | "n-suf" | "ctr")
-                    });
-                    (
-                        *example_matches,
-                        length == 1 && word.pos.iter().any(|pos| pos == "prt"),
-                        word.common,
-                        if follows_number { counter } else { standalone },
-                        word.term == text,
-                    )
-                })
-                .map(|(_, word)| word);
+            let mut exact = sentence_exact(&text, sentence, follows_number);
             if exact.is_none() && length >= 2 && chars[start + length - 1].is_kana() {
-                exact = deinflected_matches(&text)
-                    .into_iter()
-                    .find(|word| word.common);
+                exact = sentence_inflected(&text);
             }
             if let Some(word) = exact {
+                if let Some(prefix_len) =
+                    sentence_construction_prefix(&chars[start..start + count], length, &word)
+                {
+                    let prefix: String = chars[start..start + prefix_len].iter().collect();
+                    if let Some(base) = sentence_exact(&prefix, sentence, follows_number)
+                        .or_else(|| sentence_inflected(&prefix))
+                    {
+                        found = Some((prefix_len, base));
+                        break;
+                    }
+                }
+                let topic = matches!(chars[start], 'は' | 'も');
+                let continuation_min_length = length.saturating_sub(1);
+                // A kana homograph can swallow a particle and the beginning of
+                // a following word (e.g. がよく as 我欲). Prefer a common verb,
+                // adjective or adverb after a particle in context.
+                if length > 1
+                    && matches!(
+                        chars[start],
+                        'に' | 'が' | 'を' | 'へ' | 'で' | 'と' | 'は' | 'も'
+                    )
+                    && count > continuation_min_length
+                    && words.last().is_some_and(|(range, previous)| {
+                        range.end == start
+                            && (!(topic || count == length)
+                                || (chars[start] == 'も'
+                                    && matches!(chars[start - 1], 'て' | 'で'))
+                                || previous
+                                    .pos
+                                    .iter()
+                                    .any(|pos| matches!(pos.as_str(), "n" | "pn" | "num")))
+                    })
+                    && (continuation_min_length..count).rev().any(|next_len| {
+                        let next: String = chars[start + 1..start + 1 + next_len].iter().collect();
+                        let is_continuation = |word: &Word| {
+                            word.common
+                                && word.pos.iter().any(|pos| {
+                                    pos.starts_with('v')
+                                        || matches!(pos.as_str(), "adv" | "adj-i" | "adj-na")
+                                })
+                        };
+                        sentence_exact(&next, sentence, false)
+                            .is_some_and(|word| is_continuation(&word))
+                            || deinflected_matches(&next).iter().any(is_continuation)
+                    })
+                    && let Some(particle) =
+                        sentence_exact(&chars[start].to_string(), sentence, false)
+                    && particle.pos.iter().any(|pos| pos == "prt")
+                {
+                    found = Some((1, particle));
+                    break;
+                }
+                // A word starting with は can straddle a topic boundary, as in
+                // 犬はしっぽ. Prefer the particle when it exposes a longer common word.
+                if length > 1
+                    && chars[start] == 'は'
+                    && words.last().is_some_and(|(range, previous)| {
+                        range.end == start
+                            && (!previous.pos.iter().any(|pos| pos == "prt")
+                                || matches!(
+                                    previous.term.as_str(),
+                                    "に" | "で" | "と" | "へ" | "から" | "まで" | "より"
+                                ))
+                    })
+                    && (length..count).rev().any(|next_len| {
+                        let next: String = chars[start + 1..start + 1 + next_len].iter().collect();
+                        sentence_exact(&next, sentence, false).is_some_and(|word| word.common)
+                    })
+                    && let Some(particle) = sentence_exact("は", sentence, false)
+                {
+                    found = Some((1, particle));
+                    break;
+                }
                 found = Some((length, word));
                 break;
             }
@@ -706,6 +972,48 @@ pub fn deinflected_matches(query: &str) -> Vec<Word> {
     }
     out.truncate(20);
     out
+}
+
+/// Pair an inflected spelling with the kana form generated by the same rule.
+pub fn conjugated_reading(surface: &str, word: &Word) -> Option<String> {
+    let classes = word.classes(&word.term);
+    let reading_classes = classes & word.classes(&word.reading);
+    let surface = normalize(surface);
+    let readings = conjugation::forms(&word.reading, reading_classes);
+    if let Some(reading) = readings
+        .iter()
+        .flat_map(|form| &form.variants)
+        .find(|reading| normalize(reading) == surface)
+    {
+        return Some(reading.clone());
+    }
+    let basic = conjugation::forms(&word.term, classes)
+        .iter()
+        .find_map(|form| {
+            let index = form
+                .variants
+                .iter()
+                .position(|variant| normalize(variant) == surface)?;
+            let read = readings.iter().find(|read| read.label == form.label)?;
+            read.variants.get(index).cloned()
+        });
+    basic.or_else(|| {
+        let readings = advanced::forms(&word.reading, reading_classes, word.transitive());
+        if let Some(reading) = readings
+            .iter()
+            .find(|reading| normalize(&reading.spelling) == surface)
+        {
+            return Some(reading.spelling.clone());
+        }
+        let forms = advanced::forms(&word.term, classes, word.transitive());
+        let form = forms
+            .iter()
+            .find(|form| normalize(&form.spelling) == surface)?;
+        readings
+            .into_iter()
+            .find(|read| read.number == form.number)
+            .map(|read| read.spelling)
+    })
 }
 
 #[derive(Deserialize)]
