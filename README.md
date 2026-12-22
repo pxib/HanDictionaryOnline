@@ -28,6 +28,8 @@ Click a dictionary result, the featured Japanese word, a saved word, or a quiz w
 
 Each page shows the available meanings and readings. Try **食べる** for examples and verb forms, or **木漏れ日** for alternative spellings and a multi-kanji breakdown. Select an individual kanji to see readings, stroke count, radical and other words using that character. A dot in a kun reading marks the kana following the kanji. Select another spelling or a related word to open its page.
 
+Muted green and terracotta pitch-accent contours mark high and low morae for available dictionary headword readings. Short colour transitions and solid steps mark pitch changes within a typographic region, while dashed vertical connectors join furigana and ordinary kana when their drawing levels differ.
+
 Select **Pronunciation** to hear a word on Windows. Under **Settings → TTS layers**, choose Automatic (Jisho → Edge → Windows), Edge first, or a single source. Jisho looks up recordings by exact spelling and reading. Edge TTS sends the reading to Microsoft's online speech service and uses the Japanese Nanami neural voice. Windows TTS speaks the reading using an installed Japanese speech voice and works offline. The first lookup displays **Loading…** until audio is ready. Successfully played Jisho and Edge audio is cached in the `audio-cache` folder next to `library.json` for offline playback. The selected layers are saved in your library.
 
 Click the speaker next to a Japanese example sentence to hear the full sentence, including the featured example on the Dictionary page. Sentence playback uses Edge or Windows TTS according to your selected layers. Edge sentence audio is also cached for offline playback.

@@ -488,7 +488,7 @@ impl App {
             "きをつける",
             25.,
             INK,
-            false,
+            FuriganaLayout::Left,
         );
         ui.add_space(16.);
         let r = row(ui, 92.);
@@ -740,7 +740,7 @@ impl App {
             &word.reading,
             48.,
             hover_color(&word_hit, INK, RED),
-            false,
+            FuriganaLayout::Headword,
         );
         if word_hit.clicked() {
             self.show_word(word.clone());

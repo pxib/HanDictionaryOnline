@@ -230,6 +230,7 @@ fn render() {
         ("detail", 1180, 780),
         ("detail_small", 760, 650),
         ("detail_home", 1180, 780),
+        ("detail_thanks", 1180, 780),
         ("detail_full", 1180, 1360),
         ("conjugations", 1180, 780),
         ("conjugations_small", 760, 540),
@@ -250,6 +251,14 @@ fn render() {
                 app.clear();
                 app.go(Page::Dictionary);
                 app.show_word(data::featured()[0].0.clone());
+            }
+            "detail_thanks" => {
+                app.go(Page::Dictionary);
+                let word = crate::reference::local_matches("有難う")
+                    .into_iter()
+                    .find(|word| word.term == "有難う" && word.reading == "ありがとう")
+                    .unwrap();
+                app.show_word(word);
             }
             "detail_full" => {
                 app.go(Page::Dictionary);
@@ -448,7 +457,8 @@ fn example_sentence_speakers_are_clickable() {
     frame(&ctx, &mut app, 1180, 780, vec![]);
     let deadline = Instant::now() + Duration::from_secs(5);
     let sentence = loop {
-        let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        output.textures_delta.clear();
         let sentence = visible_text(&output, data::featured()[0].1).unwrap();
         if output.shapes.iter().any(|shape| {
             if let egui::Shape::Text(text) = &shape.shape {
@@ -479,7 +489,8 @@ fn example_sentence_speakers_are_clickable() {
     app.toast = None;
     app.show_word(crate::reference::local_matches("食べる").remove(0));
     frame(&ctx, &mut app, 1180, 780, vec![]);
-    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    output.textures_delta.clear();
     let sentence = visible_text(&output, "もっと果物を食べるべきです。").unwrap();
     click(&ctx, &mut app, sentence.right() + 19., sentence.center().y);
     assert!(
@@ -503,7 +514,8 @@ fn featured_sentence_word_preview_and_navigation() {
     ctx.set_global_style(style);
     app.feature = 0;
     frame(&ctx, &mut app, 1180, 780, vec![]);
-    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    output.textures_delta.clear();
     let sentence = visible_text(&output, data::featured()[0].1).unwrap();
     let pointer = pos2(sentence.left() + 10., sentence.center().y);
     frame(
@@ -515,7 +527,8 @@ fn featured_sentence_word_preview_and_navigation() {
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        output.textures_delta.clear();
         if visible_text(&output, "Click to open word page").is_some() {
             break;
         }
@@ -524,7 +537,8 @@ fn featured_sentence_word_preview_and_navigation() {
     }
     click(&ctx, &mut app, pointer.x, pointer.y);
     assert_eq!(app.trail.len(), 1);
-    let output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    output.textures_delta.clear();
     assert!(visible_text(&output, "Meanings & examples").is_some());
 }
 

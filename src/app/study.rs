@@ -180,7 +180,11 @@ impl App {
             &word.reading,
             30.,
             hover_color(&response, INK, RED),
-            false,
+            if location.is_none() {
+                FuriganaLayout::Headword
+            } else {
+                FuriganaLayout::Left
+            },
         );
         let x = term.right() + 20.;
         let width = content.right() - x;
@@ -563,7 +567,7 @@ impl App {
                     &w.reading,
                     24.,
                     INK,
-                    false,
+                    FuriganaLayout::Left,
                 );
                 fit(
                     ui,
@@ -610,7 +614,7 @@ impl App {
             &q.word.reading,
             44.,
             INK,
-            true,
+            FuriganaLayout::Centered,
         );
         ui.add_space(20.);
         let keyboard = self.dialog.is_none() && !ui.ctx().egui_wants_keyboard_input();

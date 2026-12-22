@@ -84,6 +84,10 @@ impl App {
                     "JMdict and KANJIDIC2 © Electronic Dictionary Research and Development Group, adapted under CC BY-SA 4.0. Online results via Jisho.org. Examples from Tatoeba contributors, CC BY 2.0 FR. See assets/SOURCES.md for credits.",
                 );
                 description(ui, "www.edrdg.org/edrdg/licence.html");
+                description(
+                    ui,
+                    "Pitch accent data provided by Uros O. through Kanjium (github.com/mifunetoshiro/kanjium), CC BY-SA 4.0.",
+                );
                 if action(ui, "Copy library location", true) {
                     ctx.copy_text(self.path.display().to_string());
                     self.notify("Library location copied");
@@ -129,7 +133,15 @@ impl App {
             }
             Dialog::Save(word) => {
                 let r = row(ui, 78.);
-                furigana(ui, r, &word.term, &word.reading, 24., INK, false);
+                furigana(
+                    ui,
+                    r,
+                    &word.term,
+                    &word.reading,
+                    24.,
+                    INK,
+                    FuriganaLayout::Left,
+                );
                 ui.add_space(6.);
                 let mut add = None;
                 ScrollArea::vertical()

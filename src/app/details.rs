@@ -325,7 +325,7 @@ impl App {
             kana,
             47.,
             INK,
-            false,
+            FuriganaLayout::Headword,
         );
         let mut x = term_bounds.right() + 18.;
         for (label, bg, fg) in [
@@ -555,7 +555,7 @@ impl App {
                         r,
                         22.,
                         hover_color(&res, INK, RED),
-                        false,
+                        FuriganaLayout::Headword,
                     );
                     icon(
                         ui,
@@ -635,7 +635,7 @@ impl App {
                                 &w.reading,
                                 22.,
                                 color,
-                                false,
+                                FuriganaLayout::Headword,
                             );
                             fit(
                                 ui,

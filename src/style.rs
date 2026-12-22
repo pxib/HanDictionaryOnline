@@ -320,6 +320,13 @@ fn furigana_matches_written_kana() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FuriganaLayout {
+    Headword,
+    Left,
+    Centered,
+}
+
 pub fn furigana(
     ui: &Ui,
     area: Rect,
@@ -327,9 +334,39 @@ pub fn furigana(
     reading: &str,
     size: f32,
     color: Color32,
-    centered: bool,
+    mode: FuriganaLayout,
 ) -> Rect {
+    let centered = mode == FuriganaLayout::Centered;
     let parts = ruby_parts(term, reading);
+    let rendered_reading = parts
+        .iter()
+        .map(|(base, ruby)| {
+            if ruby.is_empty() {
+                *base
+            } else {
+                ruby.as_str()
+            }
+        })
+        .collect::<String>();
+    use wana_kana::ConvertJapanese;
+    let accent = (reading.is_empty() || rendered_reading.to_hiragana() == reading.to_hiragana())
+        .then(|| crate::pitch::accent(term, reading))
+        .flatten();
+    let pitch = accent.map(|accent| crate::pitch::levels(&rendered_reading, accent));
+    let padded_ruby = mode == FuriganaLayout::Headword && pitch.is_some();
+    let final_drop = accent.is_some_and(|accent| {
+        accent > 0 && accent == crate::pitch::mora_count(&rendered_reading.to_hiragana())
+    });
+    let space = if pitch.is_some() {
+        crate::pitch::SPACE
+    } else {
+        0.
+    };
+    let gap = if parts.iter().any(|(_, ruby)| !ruby.is_empty()) {
+        space * 2.
+    } else {
+        0.
+    };
     let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     let show = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("show_romaji"))
@@ -351,46 +388,102 @@ pub fn furigana(
         painter.layout_job(job)
     };
     let layout = |size: f32| {
-        parts
+        let mut offset = 0;
+        let clearance = crate::pitch::ruby_horizontal_clearance(size * 0.43);
+        let galleys = parts
             .iter()
-            .map(|(base, ruby)| {
+            .enumerate()
+            .map(|(index, (base, ruby))| {
                 let base = painter.layout_no_wrap((*base).to_owned(), jp(size), color);
-                let ruby = painter.layout_no_wrap(ruby.clone(), jp(size * 0.43), RED);
-                let width = base.size().x.max(ruby.size().x);
+                let mut ruby = painter.layout_no_wrap(ruby.clone(), jp(size * 0.43), RED);
+                let has_ruby = !ruby.text().is_empty();
+                let end = offset
+                    + if has_ruby { ruby.text() } else { base.text() }
+                        .chars()
+                        .count();
+                if padded_ruby
+                    && has_ruby
+                    && let Some(levels) = pitch.as_ref().and_then(|levels| levels.get(offset..end))
+                {
+                    ruby = crate::pitch::space_ruby(&painter, ruby, levels, size * 0.43);
+                }
+                offset = end;
+                let mut width = base.size().x.max(ruby.size().x);
+                if padded_ruby && has_ruby && final_drop && index + 1 == parts.len() {
+                    // The final drop sits just inside the right end of the cell.
+                    width =
+                        width.max(2. * (ruby.mesh_bounds.right() + clearance + 1.) - ruby.size().x);
+                }
                 (base, ruby, width)
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        // Leave clearance for a connector at a change of annotation type.
+        let mut leading = vec![0.; parts.len()];
+        if pitch.is_some() {
+            for index in 1..parts.len() {
+                if parts[index].1.is_empty() == parts[index - 1].1.is_empty() {
+                    continue;
+                }
+                leading[index] = crate::pitch::BASELINE_SPACE;
+                if padded_ruby {
+                    let (left_base, left_ruby, left_width) = &galleys[index - 1];
+                    let (right_base, right_ruby, right_width) = &galleys[index];
+                    let left = if left_ruby.text().is_empty() {
+                        left_base
+                    } else {
+                        left_ruby
+                    };
+                    let right = if right_ruby.text().is_empty() {
+                        right_base
+                    } else {
+                        right_ruby
+                    };
+                    let left_space = (left_width + left.size().x) / 2. - left.mesh_bounds.right();
+                    let right_space =
+                        (right_width - right.size().x) / 2. + right.mesh_bounds.left();
+                    leading[index] =
+                        leading[index].max(2. * (clearance - left_space.min(right_space)));
+                }
+            }
+        }
+        (galleys, leading)
     };
-    let mut galleys = layout(size);
+    let (mut galleys, mut leading) = layout(size);
     let mut romaji = roman_layout(size);
     let dimensions = |galleys: &[(
         std::sync::Arc<egui::Galley>,
         std::sync::Arc<egui::Galley>,
         f32,
-    )]| {
-        let width = galleys.iter().map(|(_, _, w)| w).sum::<f32>();
+    )],
+                      leading: &[f32]| {
+        let width = galleys.iter().map(|(_, _, w)| w).sum::<f32>() + leading.iter().sum::<f32>();
         let base = galleys
             .iter()
             .map(|(b, _, _)| b.size().y)
             .fold(0., f32::max);
         let ruby = galleys
             .iter()
-            .filter(|(_, r, _)| !r.is_empty())
+            .filter(|(_, r, _)| !r.text().is_empty())
             .map(|(_, r, _)| r.size().y)
             .fold(0., f32::max);
         (width, base, ruby)
     };
-    let (width, base, ruby) = dimensions(&galleys);
-    let roman_height = |g: &egui::Galley| if g.is_empty() { 0. } else { g.size().y };
-    let scale = (area.width() / width.max(romaji.size().x).max(1.))
-        .min(area.height() / (base + ruby + roman_height(&romaji)).max(1.))
+    let (width, base, ruby) = dimensions(&galleys, &leading);
+    let leading_width: f32 = leading.iter().sum();
+    let roman_height = |g: &egui::Galley| if g.text().is_empty() { 0. } else { g.size().y };
+    let scale = ((area.width() - leading_width).max(1.) / (width - leading_width).max(1.))
+        .min(area.width() / romaji.size().x.max(1.))
+        .min(
+            (area.height() - space * 2. - gap).max(1.)
+                / (base + ruby + roman_height(&romaji)).max(1.),
+        )
         .min(1.);
     if scale < 1. {
-        galleys = layout(size * scale);
+        (galleys, leading) = layout(size * scale);
         romaji = roman_layout(size * scale);
     }
-    let (width, base, ruby) = dimensions(&galleys);
-    let height = base + ruby + roman_height(&romaji);
+    let (width, base, ruby) = dimensions(&galleys, &leading);
+    let height = base + ruby + roman_height(&romaji) + space * 2. + gap;
     let total_width = width.max(romaji.size().x);
     let left = if centered {
         area.center().x - total_width / 2.
@@ -404,26 +497,338 @@ pub fn furigana(
     };
     let top = area.center().y - height / 2.;
     let bounds = rect(pos2(left, top), total_width, height);
-    for (b, r, w) in galleys {
-        if !r.is_empty() {
-            painter.galley(pos2(x + (w - r.size().x) / 2., top), r, RED);
+    let base_top = top + space + ruby + gap;
+    // Keep the ruby lines aligned across all furigana groups in the headword.
+    let ruby_ink = galleys
+        .iter()
+        .filter(|(_, r, _)| !r.text().is_empty())
+        .fold(Rect::NOTHING, |bounds, (_, r, _)| {
+            bounds.union(r.mesh_bounds)
+        });
+    let ruby_top = if mode == FuriganaLayout::Headword && ruby_ink.is_positive() {
+        let base_ink_top = galleys
+            .iter()
+            .filter(|(_, r, _)| !r.text().is_empty())
+            .map(|(b, _, _)| b.mesh_bounds.top())
+            .fold(f32::INFINITY, f32::min);
+        // Close the visual gap, including the room for the lower pitch line.
+        // Font row heights include substantial whitespace above the kanji.
+        let glyph_gap = 1. + size * scale * (7. / 47.);
+        base_top + base_ink_top - ruby_ink.bottom() - glyph_gap
+    } else {
+        top + space
+    };
+    let mut contour = if padded_ruby && ruby_ink.is_positive() {
+        crate::pitch::Contour::with_ruby_clearance(
+            ruby_ink.translate(vec2(0., ruby_top)),
+            size * scale * 0.43,
+        )
+    } else {
+        crate::pitch::Contour::default()
+    };
+    let mut offset = 0;
+    for ((b, r, w), leading) in galleys.into_iter().zip(leading) {
+        x += leading;
+        let base_pos = pos2(x + (w - b.size().x) / 2., base_top);
+        let ruby_pos = pos2(x + (w - r.size().x) / 2., ruby_top);
+        let has_ruby = !r.text().is_empty();
+        let (annotation, annotation_pos) = if !has_ruby {
+            (&b, base_pos)
+        } else {
+            (&r, ruby_pos)
+        };
+        let end = offset + annotation.text().chars().count();
+        if let Some(levels) = pitch.as_ref().and_then(|levels| levels.get(offset..end)) {
+            contour.add(
+                (0, has_ruby),
+                annotation,
+                annotation_pos,
+                0,
+                levels,
+                x..x + w,
+            );
         }
-        painter.galley(pos2(x + (w - b.size().x) / 2., top + ruby), b, color);
+        offset = end;
+        if has_ruby {
+            painter.galley(ruby_pos, r, RED);
+        }
+        painter.galley(base_pos, b, color);
         x += w;
     }
-    if !romaji.is_empty() {
+    if !romaji.text().is_empty() {
         let roman_x = if centered {
             area.center().x - romaji.size().x / 2.
         } else {
             left
         };
-        painter.galley(pos2(roman_x, top + ruby + base), romaji, MUTED);
+        painter.galley(
+            pos2(roman_x, top + ruby + base + space * 2. + gap),
+            romaji,
+            MUTED,
+        );
     }
+    if final_drop {
+        contour.mark_final_drop();
+    }
+    contour.paint(&painter, Pos2::ZERO);
     bounds
 }
 pub fn set_show_romaji(ctx: &Context, show: bool) {
     ctx.data_mut(|d| d.insert_temp(Id::unique("show_romaji"), show));
 }
+
+#[cfg(test)]
+#[test]
+fn headword_pitch_clearance_scales_with_furigana() {
+    let ctx = Context::default();
+    let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = setup(ui.ctx());
+    });
+    initial.textures_delta.clear();
+    set_show_romaji(&ctx, false);
+    for size in [47., 24.] {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            furigana(
+                ui,
+                rect(pos2(20., 20.), 200., 150.),
+                "猫",
+                "ねこ",
+                size,
+                INK,
+                FuriganaLayout::Headword,
+            );
+        });
+        output.textures_delta.clear();
+        let ruby = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "ねこ" => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        let ink = ruby.galley.mesh_bounds.translate(ruby.pos.to_vec2());
+        let kanji = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "猫" => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        let kanji_ink = kanji.galley.mesh_bounds.translate(kanji.pos.to_vec2());
+        assert!((kanji_ink.top() - ink.bottom() - (1. + size * (7. / 47.))).abs() < 0.1);
+        let mut horizontal = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Path(path) if path.points.iter().all(|p| p.y == path.points[0].y) => {
+                Some(path.points[0].y)
+            }
+            _ => None,
+        });
+        let upper = horizontal.next().unwrap();
+        let lower = horizontal.next().unwrap();
+        let target = size * 0.43 * (3.5 / 20.);
+        assert!((ink.top() - upper - 0.6 - target).abs() < 0.1);
+        assert!((lower - ink.bottom() - 0.6 - target).abs() < 0.1);
+        let transition = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::LineSegment { points, .. } if points[0].x == points[1].x => {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let row = &ruby.galley.rows[0];
+        let first = &row.glyphs[0];
+        let second = &row.glyphs[1];
+        let origin = ruby.pos.x + row.pos.x;
+        let left = origin + first.pos.x + first.uv_rect.offset.x + first.uv_rect.size.x;
+        let right = origin + second.pos.x + second.uv_rect.offset.x;
+        let target = size * 0.43 * (2.5 / 20.);
+        // Glyph positions can be rounded to physical pixels during layout.
+        assert!(transition - left - 0.6 >= target - 0.5);
+        assert!(right - transition - 0.6 >= target - 0.5);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pitch_contour_connects_furigana_and_kana() {
+    use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+    let ctx = Context::default();
+    let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = setup(ui.ctx());
+    });
+    set_show_romaji(&ctx, false);
+    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+    let (width, height) = (800, 600);
+    let mut pixels = vec![[0u8; 4]; width * height];
+    renderer.render(
+        &mut BufferMutRef::new(&mut pixels, width, height),
+        &[],
+        &initial.textures_delta,
+        initial.pixels_per_point,
+    );
+    initial.textures_delta.clear();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(width as f32, height as f32),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0., WHITE);
+            for (i, (term, reading)) in [
+                ("食べる", "たべる"),
+                ("有難う", "ありがとう"),
+                ("木漏れ日", "こもれび"),
+                ("食うや食わず", "くうやくわず"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                furigana(
+                    ui,
+                    rect(pos2(20., i as f32 * 120.), 370., 120.),
+                    term,
+                    reading,
+                    36.,
+                    INK,
+                    FuriganaLayout::Headword,
+                );
+                furigana(
+                    ui,
+                    rect(pos2(410., i as f32 * 120.), 360., 120.),
+                    term,
+                    reading,
+                    20.,
+                    INK,
+                    FuriganaLayout::Headword,
+                );
+            }
+            // The mockup is a phrase, not a single dictionary entry. Supply
+            // its illustrated levels directly to exercise the same renderer.
+            for (x, size) in [(20., 36.), (410., 20.)] {
+                let painter = ui.painter();
+                let ruby = painter.layout_no_wrap("しょうこ".into(), jp(size * 0.43), RED);
+                let base = painter.layout_no_wrap("証拠".into(), jp(size), INK);
+                let kana = painter.layout_no_wrap("ね".into(), jp(size), INK);
+                let w = base.size().x.max(ruby.size().x);
+                let top = 490. + (100. - ruby.size().y - base.size().y - 6.) / 2.;
+                let ruby_pos = pos2(x + (w - ruby.size().x) / 2., top);
+                let base_pos = pos2(x + (w - base.size().x) / 2., top + ruby.size().y + 6.);
+                let kana_pos = pos2(x + w + crate::pitch::BASELINE_SPACE, base_pos.y);
+                let mut contour = crate::pitch::Contour::default();
+                contour.add(
+                    (0, true),
+                    &ruby,
+                    ruby_pos,
+                    0,
+                    &[false, false, true, true],
+                    x..x + w,
+                );
+                contour.add(
+                    (0, false),
+                    &kana,
+                    kana_pos,
+                    0,
+                    &[false],
+                    kana_pos.x..kana_pos.x + kana.size().x,
+                );
+                painter.galley(ruby_pos, ruby, RED);
+                painter.galley(base_pos, base, INK);
+                painter.galley(kana_pos, kana, INK);
+                contour.paint(painter, Pos2::ZERO);
+            }
+        },
+    );
+    let paths: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    for (row, expected) in [2, 4, 3, 4, 3].into_iter().enumerate() {
+        for column in 0..2 {
+            let area = rect(pos2(column as f32 * 400., row as f32 * 120.), 400., 120.);
+            let horizontal: Vec<_> = paths
+                .iter()
+                .filter(|path| {
+                    area.contains(path.points[0])
+                        && path.points.iter().all(|point| point.y == path.points[0].y)
+                })
+                .collect();
+            assert_eq!(horizontal.len(), expected, "row {row}, column {column}");
+            assert!(horizontal.iter().any(|path| path.points.len() >= 3));
+            let vertical: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, .. }
+                        if area.contains(points[0]) && points[0].x == points[1].x =>
+                    {
+                        Some(*points)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if row == 0 {
+                assert_eq!(vertical.len(), 1);
+            } else {
+                assert!(vertical.len() >= 2);
+            }
+            if row == 4 {
+                // In the supplied mockup the first step rises within ruby,
+                // then a dashed connector descends to the ordinary kana.
+                let first = horizontal[0].points.last().unwrap();
+                let second = horizontal[1].points.last().unwrap();
+                let solid: Vec<_> = vertical
+                    .iter()
+                    .filter(|line| line[0].x == first.x)
+                    .collect();
+                assert_eq!(solid.len(), 1);
+                assert_eq!(solid[0][0], *first);
+                assert_eq!(solid[0][1], horizontal[1].points[0]);
+                let dashed: Vec<_> = vertical
+                    .iter()
+                    .filter(|line| line[0].x == second.x)
+                    .collect();
+                assert!(dashed.len() >= 2);
+                assert_eq!(dashed[0][0], *second);
+                assert_eq!(dashed.last().unwrap()[1], horizontal[2].points[0]);
+                assert!(
+                    dashed
+                        .windows(2)
+                        .all(|pair| pair[0][1].distance(pair[1][0]) > 0.)
+                );
+            }
+        }
+    }
+    if std::env::var_os("KOTOBA_PREVIEWS").is_some() {
+        let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        renderer.render(
+            &mut BufferMutRef::new(&mut pixels, width, height),
+            &shapes,
+            &output.textures_delta,
+            output.pixels_per_point,
+        );
+        image::save_buffer(
+            "target/pitch-preview.png",
+            bytemuck::cast_slice(&pixels),
+            width as u32,
+            height as u32,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+    output.textures_delta.clear();
+}
+
 pub fn line(ui: &Ui, a: Pos2, b: Pos2) {
     ui.painter().line_segment([a, b], Stroke::new(1., LINE));
 }
