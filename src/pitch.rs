@@ -64,6 +64,7 @@ pub fn space_ruby(
 
 struct Dictionary {
     words: HashMap<(String, String), usize>,
+    pairs: std::collections::HashSet<(char, char)>,
     readings: HashMap<String, Option<usize>>,
 }
 
@@ -104,8 +105,24 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
             })
             .or_insert(Some(accent));
     }
-    Dictionary { words, readings }
+    let pairs = words
+        .keys()
+        .filter_map(|(term, _)| {
+            let mut chars = term.chars();
+            let pair = (chars.next()?, chars.next()?);
+            chars.next().is_none().then_some(pair)
+        })
+        .collect();
+    Dictionary {
+        words,
+        readings,
+        pairs,
+    }
 });
+
+pub fn known_pair(first: char, second: char) -> bool {
+    DICTIONARY.pairs.contains(&(first, second))
+}
 
 fn joins_mora(c: char) -> bool {
     matches!(

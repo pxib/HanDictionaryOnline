@@ -4,6 +4,7 @@ mod audio;
 mod conjugation;
 mod data;
 mod dictionary;
+mod handwriting;
 mod learning;
 mod pitch;
 mod quiz;

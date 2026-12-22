@@ -20,6 +20,22 @@ Inflected searches such as 取り戻せなかった show the matching dictionary
 
 To disable transitions and the search spinner, clear **Enable animations** under **Settings → Motion**. Kotoba saves this preference and keeps the search status visible.
 
+## Handwriting
+
+![Drawing 本 with joined strokes to complete 日本](assets/handwriting.png)
+
+On the Dictionary page, select **Handwriting** (the pencil beside **Search** in a narrow window). Draw one kanji, hiragana or katakana character in the square. Each time you lift the pen or release the mouse, Kotoba ranks 16 matches. **Undo** removes the last stroke and **Clear pad** starts the character over.
+
+Use **Stabilizer** at the top of the pad to reduce wobble. **Light** is the default. Try **Strong** for a shaky mouse or **Off** for the original lines. Changing the level redraws the current character and updates the matches without requiring you to write it again. Kotoba remembers the level even when personalization is off.
+
+Choose a match to insert it in the editable search text and clear the pad for the next character. You can mix typing and drawing, place the caret, or select text to replace it. **Use text** returns to the search box. **Search** submits the query as usual. **Esc** discards the draft.
+
+Recognition runs on your device without `reference.bin`. Every installation includes the same neural network and 6,608 stroke templates. The network recognizes the shape of the ink, including some heavily abbreviated forms. The stroke matcher considers the path of the pen, allowing for joined and reordered strokes. Adjacent characters in the search text give a small boost to candidates that form known two-character words. Cursive coverage varies by character. If the intended match is missing, separate a few strokes and try again.
+
+**Settings → Handwriting** controls personalization. By default, Kotoba remembers the matches you keep when you choose **Use text** or **Search**. Removing a character before accepting the draft or cancelling the dialog discards that feedback. Similar shapes can bring your preferred matches higher in the list on later searches.
+
+Kotoba stores up to 512 character choices and compact shape signatures in your local `library.json`. People using the same library share those preferences. Separate Windows accounts normally have separate libraries. The shared model never changes. Turn off **Personalize handwriting matches** to pause learning and ignore saved preferences, or choose **Reset handwriting** to erase them. Kotoba never saves the original pen strokes or sends the handwriting data to a service. Submitted search text goes to Jisho as usual.
+
 ## Learning with Dashboard
 
 ![Dashboard with sample study activity](assets/dashboard.png)

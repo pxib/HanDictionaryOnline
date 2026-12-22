@@ -21,6 +21,10 @@ fn action(ui: &mut Ui, label: &str, enabled: bool) -> bool {
 
 impl App {
     pub(super) fn modal(&mut self, ctx: &Context, d: Dialog) {
+        if let Dialog::Handwriting(pad) = d {
+            self.handwriting_dialog(ctx, pad);
+            return;
+        }
         if matches!(d, Dialog::Conjugations) {
             self.conjugation_dialog(ctx);
             return;
@@ -34,12 +38,13 @@ impl App {
             Dialog::Name(Some(_), _) => "Rename list",
             Dialog::Name(None, _) => "New list",
             Dialog::Delete(_) => "Delete list?",
+            Dialog::ResetHandwriting => "Reset handwriting?",
             Dialog::Remove(..) => "Remove word?",
             Dialog::Manual(_, None) => "Add a word",
             Dialog::Manual(_, Some(_)) => "Edit word",
             Dialog::About => "About Kotoba",
             Dialog::History => "Search history",
-            Dialog::Conjugations | Dialog::Sentences => unreachable!(),
+            Dialog::Conjugations | Dialog::Sentences | Dialog::Handwriting(_) => unreachable!(),
         };
         let frame = Frame::new().fill(WHITE).inner_margin(26).corner_radius(16);
         let id = Id::unique(heading);
@@ -69,25 +74,37 @@ impl App {
         ui.add_space(15.);
         let max_height = (ctx.content_rect().height() - 255.).clamp(150., 360.);
         match d {
-            Dialog::Conjugations | Dialog::Sentences => unreachable!(),
+            Dialog::Conjugations | Dialog::Sentences | Dialog::Handwriting(_) => unreachable!(),
             Dialog::About => {
-                description(
-                    ui,
-                    "Japanese → English dictionary and offline vocabulary practice.",
-                );
-                description(
-                    ui,
-                    "Search with Ctrl+K. Submitted searches go to Jisho.org. View more sentences searches Tatoeba.org. Recent searches, lists and FSRS learning progress stay on this device.",
-                );
-                description(
-                    ui,
-                    "JMdict and KANJIDIC2 © Electronic Dictionary Research and Development Group, adapted under CC BY-SA 4.0. Online results via Jisho.org. Examples from Tatoeba contributors, CC BY 2.0 FR. See assets/SOURCES.md for credits.",
-                );
-                description(ui, "www.edrdg.org/edrdg/licence.html");
-                description(
-                    ui,
-                    "Pitch accent data provided by Uros O. through Kanjium (github.com/mifunetoshiro/kanjium), CC BY-SA 4.0.",
-                );
+                ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() - 200.)
+                    .show(ui, |ui| {
+                        description(
+                            ui,
+                            "Japanese → English dictionary and offline vocabulary practice.",
+                        );
+                        description(
+                            ui,
+                            "Search with Ctrl+K. Submitted searches go to Jisho.org. View more sentences searches Tatoeba.org. Recent searches, lists and FSRS learning progress stay on this device.",
+                        );
+                        description(
+                            ui,
+                            "JMdict and KANJIDIC2 © Electronic Dictionary Research and Development Group, adapted under CC BY-SA 4.0. Online results via Jisho.org. Examples from Tatoeba contributors, CC BY 2.0 FR. See assets/SOURCES.md for credits.",
+                        );
+                        description(ui, "www.edrdg.org/edrdg/licence.html");
+                        description(
+                            ui,
+                            "Pitch accent data provided by Uros O. through Kanjium (github.com/mifunetoshiro/kanjium), CC BY-SA 4.0.",
+                        );
+                        description(
+                            ui,
+                            "Handwriting templates adapted from KanjiVG © Ulrich Apel, CC BY-SA 3.0. kanjivg.tagaini.net",
+                        );
+                        description(
+                            ui,
+                            "Offline model trained on KanjiVG, Tomoe by Hiroyuki Komatsu and the Kuzushiji datasets by CODH and NIJL. Model licensed under CC BY-SA 4.0. See assets/SOURCES.md.",
+                        );
+                    });
                 if action(ui, "Copy library location", true) {
                     ctx.copy_text(self.path.display().to_string());
                     self.notify("Library location copied");
@@ -296,6 +313,17 @@ impl App {
                         self.notify("Word saved");
                         close = true;
                     }
+                }
+            }
+            Dialog::ResetHandwriting => {
+                description(
+                    ui,
+                    "Forget all handwriting choices in this library? The shared model, saved words and search history will be kept.",
+                );
+                if action(ui, "Forget saved shapes", true) {
+                    self.library.handwriting.clear();
+                    self.save();
+                    close = true;
                 }
             }
             Dialog::Delete(i) => {

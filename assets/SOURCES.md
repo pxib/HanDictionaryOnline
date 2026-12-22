@@ -8,6 +8,28 @@ The optional reference indexes Japanese spellings and readings, associates Engli
 
 The embedded `study-kanji.json.gz` contains the KANJIDIC2 English meanings, Japanese on and kun readings, radical numbers and stroke counts from `reference.bin`, with the attribution and CC BY-SA 4.0 licence above. Run `py -3 tools/build_study_kanji.py` after rebuilding the index to refresh the exercise data, then rebuild Kotoba. The application can use these fields without the optional external index.
 
+## Handwriting
+
+The stroke templates in `handwriting.json.gz` are adapted from [KanjiVG](https://kanjivg.tagaini.net/), copyright © 2009–2013 Ulrich Apel, and distributed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). The conversion selects 6,608 Japanese characters and symbols, approximates the Bézier curves with polylines, rounds their coordinates and retains stroke order. It omits the component metadata.
+
+To rebuild, download [kanjivg-20260714.xml.gz](https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714.xml.gz) into `target`, run `py -3 tools/build_handwriting.py`, then rebuild Kotoba.
+
+### Shared neural model
+
+The embedded `ink-model.bin` and test-only `ink-validation.bin` are provided under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The model combines rendered KanjiVG strokes with [tomoe_data by Hiroyuki Komatsu](https://github.com/hiroyuki-komatsu/tomoe_data/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) and the [KMNIST datasets](https://github.com/rois-codh/kmnist) created by CODH, adapted from the [Kuzushiji Dataset](https://doi.org/10.20676/00000341) created by NIJL and others (CC BY-SA 4.0). The historical validation images and the cursive pen-path tests are resized or traced adaptations of Kuzushiji-Kanji and Kuzushiji-49 samples.
+
+The three convolutional layers and two dense layers classify a 24 × 24 grayscale image. The training script varies pen width, slant, spacing, point density, stroke order and joins. It includes 3,149 modern labels and 989 historical labels with at least 25 examples each, for 3,211 distinct labels. The geometric matcher covers additional characters. Kotoba uses two-character headwords from the Kanjium data below for context.
+
+The bundled model trained for 16 epochs on 146,351 examples. On 11,266 held-out historical images, the neural network alone ranked the correct label first 89.55% of the time and in the first eight 98.33% of the time. The corresponding figures on 6,298 simulated drawings were 97.78% and 99.97%. The split holds out images, not writers or source books. Simulated examples use new variations on the same templates. These scores do not measure live mouse, touch or pen performance or the combined candidate ranking.
+
+To reproduce the training run, place the following files in `target/ink-training` with their original filenames.
+
+- [all.tdic](https://raw.githubusercontent.com/hiroyuki-komatsu/tomoe_data/main/all.tdic) (SHA-256 `41d50c6ae4df24bac0c53f9ddc8a3d1eb96e436c4ab544b8c5b9b61dc267e8f4`)
+- [kkanji.tar](https://codh.rois.ac.jp/kmnist/dataset/kkanji/kkanji.tar)
+- [k49-train-imgs.npz](https://codh.rois.ac.jp/kmnist/dataset/k49/k49-train-imgs.npz), [k49-train-labels.npz](https://codh.rois.ac.jp/kmnist/dataset/k49/k49-train-labels.npz) and [k49_classmap.csv](https://codh.rois.ac.jp/kmnist/dataset/k49/k49_classmap.csv)
+
+Run `py -3 tools/train_handwriting.py` with the existing stroke templates. Run again with `--fixtures` to regenerate the 60 test images without training. The bundled model used Python 3.14, PyTorch 2.14.0 CPU, NumPy 2.5.2 and Pillow 12.3.0. Training uses a fixed seed, though numerical results can vary by platform. When replacing the network, change the profile key `ink_v1` in `src/handwriting.rs` so saved activation signatures from the old network are ignored. Building or running Kotoba with the included model does not require Python or any training data downloads.
+
 ## Pitch accents
 
 The embedded `pitch-accents.tsv.gz` contains the original [`accents.txt`](https://github.com/mifunetoshiro/kanjium/blob/master/data/source_files/raw/accents.txt) from [Kanjium](https://github.com/mifunetoshiro/kanjium), compressed without changing the data. Pitch accent data is provided by Uros O. (Uros Ozvatic) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Kotoba displays the first listed accent for a matching spelling and reading.

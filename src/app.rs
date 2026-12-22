@@ -9,6 +9,7 @@ use std::{
 mod dashboard;
 mod details;
 mod dialogs;
+mod handwriting;
 mod sentence_links;
 mod sentence_quiz;
 mod study;
@@ -32,8 +33,9 @@ enum Page {
     Quiz,
     Settings,
 }
-#[derive(Clone)]
 enum Dialog {
+    Handwriting(Box<handwriting::Pad>),
+    ResetHandwriting,
     Remove(usize, usize),
     Save(Word),
     Name(Option<usize>, Option<Word>),
@@ -609,6 +611,46 @@ impl App {
             font(15.),
             MUTED,
         );
+        ui.add_space(16.);
+        let r = row(ui, 118.);
+        panel(ui, r);
+        let p = r.min + vec2(24., 0.);
+        text(ui, p + vec2(0., 25.), "Handwriting", bold(19.), INK);
+        let mut enabled = !self.library.handwriting.disabled;
+        if ui
+            .place(
+                rect(p + vec2(0., 40.), 330., 32.),
+                egui::Checkbox::new(
+                    &mut enabled,
+                    egui::RichText::new("Personalize handwriting matches").font(font(17.)),
+                ),
+            )
+            .changed()
+        {
+            self.library.handwriting.disabled = !enabled;
+            self.save();
+        }
+        let count = self.library.handwriting.len();
+        fit(
+            ui,
+            rect(p + vec2(0., 76.), r.width() - 48., 28.),
+            &format!(
+                "Saved shapes in this library · {count}     Turn off to pause learning and use only the shared model."
+            ),
+            font(15.),
+            MUTED,
+        );
+        if count > 0
+            && button(
+                ui,
+                rect(r.right_top() + vec2(-188., 30.), 164., 40.),
+                "Reset handwriting",
+                None,
+                Outline,
+            )
+        {
+            self.open(Dialog::ResetHandwriting);
+        }
     }
     fn banner(&mut self, ui: &mut Ui, margin: f32) {
         let compact = !self.searched.is_empty();
@@ -656,9 +698,18 @@ impl App {
             MUTED,
         );
         let submit = rect(search.right_top() + vec2(-105., 7.), 98., 44.);
+        let wide = w >= 520.;
+        let pen_width = if wide { 140. } else { 40. };
+        let pen = rect(submit.min - vec2(pen_width + 6., 0.), pen_width, 44.);
+        let clear = rect(pen.min + vec2(-35., 5.), 32., 34.);
         let edit_rect = rect(
             search.min + vec2(48., 5.),
-            w - if self.query.is_empty() { 161. } else { 192. },
+            (if self.query.is_empty() {
+                pen.left()
+            } else {
+                clear.left()
+            }) - search.left()
+                - 51.,
             48.,
         );
         let edit = ui.place(
@@ -670,7 +721,7 @@ impl App {
                 .font(font(17.))
                 .align(egui::Align2::LEFT_CENTER)
                 .hint_text(
-                    egui::RichText::new(if w < 480. {
+                    egui::RichText::new(if edit_rect.width() < 282. {
                         "Search Japanese…"
                     } else {
                         "Search kanji, kana, romaji, or English"
@@ -682,17 +733,33 @@ impl App {
         if self.dialog.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
             edit.request_focus();
         }
-        if !self.query.is_empty()
-            && button(
-                ui,
-                rect(submit.min + vec2(-37., 5.), 32., 34.),
-                "",
-                Some(Icon::Close),
-                Plain,
-            )
-        {
+        if !self.query.is_empty() && button(ui, clear, "", Some(Icon::Close), Plain) {
             self.clear();
             edit.request_focus();
+        }
+        let write = hit(ui, pen).on_hover_text("Handwriting · Draw kanji or kana");
+        let color = hover_color(&write, MUTED, RED);
+        ui.painter()
+            .rect_filled(pen, 8, hover_color(&write, BG, PALE));
+        icon(
+            ui,
+            Icon::Pen,
+            pen.center() - vec2(if wide { 46. } else { 0. }, 0.),
+            19.,
+            color,
+        );
+        if wide {
+            center(
+                ui,
+                pen.center() + vec2(13., 0.),
+                "Handwriting",
+                bold(14.5),
+                color,
+            );
+        }
+        if write.clicked() {
+            let pad = handwriting::Pad::new(ui.ctx(), self.query.clone());
+            self.open(Dialog::Handwriting(Box::new(pad)));
         }
         if button(ui, submit, "Search", None, Primary)
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))

@@ -129,6 +129,8 @@ pub struct List {
 
 #[derive(Serialize, Deserialize)]
 pub struct Library {
+    #[serde(default)]
+    pub handwriting: crate::handwriting::Profile,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sentences: Vec<crate::sentences::Pinned>,
     #[serde(default)]
@@ -304,6 +306,7 @@ impl Default for Library {
             .collect();
         Self {
             lists,
+            handwriting: Default::default(),
             sentences: Vec::new(),
             learning: Default::default(),
             recent: vec![],

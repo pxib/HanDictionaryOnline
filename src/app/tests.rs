@@ -60,6 +60,133 @@ fn visible_text(output: &egui::FullOutput, label: &str) -> Option<Rect> {
     })
 }
 
+fn draw_stroke(ctx: &Context, app: &mut App, points: &[(f32, f32)]) {
+    let r = ctx.read_response(Id::unique("ink canvas")).unwrap().rect;
+    let at = |(x, y)| r.min + vec2(x, y) * r.width();
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let start = at(points[0]);
+    let mut events = vec![Event::PointerMoved(start), press(start, true)];
+    events.extend(points.iter().map(|p| Event::PointerMoved(at(*p))));
+    events.push(press(at(*points.last().unwrap()), false));
+    frame(ctx, app, 1180, 780, events);
+}
+
+fn label_position(ctx: &Context, app: &mut App, label: &str) -> Pos2 {
+    let mut output = render_frame(ctx, app, 1180, 780, vec![]);
+    output.textures_delta.clear();
+    visible_text(&output, label).unwrap().center()
+}
+
+fn wait_for_candidate(ctx: &Context, app: &mut App, ch: char) -> Pos2 {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        frame(ctx, app, 1180, 780, vec![]);
+        if let Some(tile) = ctx.read_response(Id::unique(("ink match", ch))) {
+            return tile.rect.center();
+        }
+        assert!(Instant::now() < until, "missing candidate {ch}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn stabilizer_updates_existing_ink_and_persists_without_learning() {
+    use crate::handwriting::Stabilizer;
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    app.library.handwriting.disabled = true;
+    app.library.animations = false;
+    assert_eq!(app.library.handwriting.stabilizer, Stabilizer::Light);
+    app.open(Dialog::Handwriting(Box::new(handwriting::Pad::new(
+        &ctx,
+        String::new(),
+    ))));
+    for _ in 0..3 {
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+    }
+    let path: Vec<_> = (0..=80)
+        .map(|i| (0.1 + i as f32 / 100., 0.5 + 0.008 * (i as f32 * 0.9).sin()))
+        .collect();
+    draw_stroke(&ctx, &mut app, &path);
+    for (label, value) in [("Strong", Stabilizer::Strong), ("Off", Stabilizer::Off)] {
+        let pos = label_position(&ctx, &mut app, label);
+        click(&ctx, &mut app, pos.x, pos.y);
+        wait_for_candidate(&ctx, &mut app, '一');
+        let saved = Library::load(&app.path).unwrap().handwriting;
+        assert_eq!(saved.stabilizer, value);
+        assert!(saved.disabled);
+        assert_eq!(saved.len(), 0);
+    }
+}
+
+#[test]
+fn handwriting_composes_query_without_submitting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    app.query = "第".into();
+    app.library.animations = false;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    let pen = label_position(&ctx, &mut app, "Handwriting");
+    click(&ctx, &mut app, pen.x, pen.y);
+    assert!(matches!(app.dialog, Some(Dialog::Handwriting(_))));
+    draw_stroke(&ctx, &mut app, &[(0.1, 0.45), (0.9, 0.43)]);
+    let clear = label_position(&ctx, &mut app, "Clear pad");
+    click(&ctx, &mut app, clear.x, clear.y);
+    label_position(&ctx, &mut app, "Matches will appear here");
+    draw_stroke(&ctx, &mut app, &[(0.1, 0.45), (0.9, 0.43)]);
+    draw_stroke(&ctx, &mut app, &[(0.52, 0.1), (0.48, 0.9)]);
+    wait_for_candidate(&ctx, &mut app, '十');
+    let undo = label_position(&ctx, &mut app, "Undo");
+    click(&ctx, &mut app, undo.x, undo.y);
+    let first = wait_for_candidate(&ctx, &mut app, '一');
+    click(&ctx, &mut app, first.x, first.y);
+    label_position(&ctx, &mut app, "Matches will appear here");
+    draw_stroke(
+        &ctx,
+        &mut app,
+        &[
+            (0.2, 0.15),
+            (0.2, 0.88),
+            (0.24, 0.17),
+            (0.78, 0.14),
+            (0.75, 0.86),
+            (0.22, 0.88),
+        ],
+    );
+    draw_stroke(&ctx, &mut app, &[(0.21, 0.52), (0.73, 0.49)]);
+    let day = wait_for_candidate(&ctx, &mut app, '日');
+    click(&ctx, &mut app, day.x, day.y);
+    assert_eq!(app.query, "第");
+    let insert = label_position(&ctx, &mut app, "Use text");
+    click(&ctx, &mut app, insert.x, insert.y);
+    assert!(app.dialog.is_none());
+    assert_eq!(app.query, "第一日");
+    assert!(app.pending.is_none());
+    assert!(app.searched.is_empty());
+    assert_eq!(Library::load(&app.path).unwrap().handwriting.len(), 2);
+    assert_eq!(
+        Library::load(&tmp.path().join("other.json"))
+            .unwrap()
+            .handwriting
+            .len(),
+        0
+    );
+    app.open(Dialog::ResetHandwriting);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+    }
+    let forget = label_position(&ctx, &mut app, "Forget saved shapes");
+    click(&ctx, &mut app, forget.x, forget.y);
+    assert_eq!(Library::load(&app.path).unwrap().handwriting.len(), 0);
+}
+
 #[test]
 fn conjugations_open_search_and_close() {
     let tmp = tempfile::tempdir().unwrap();
@@ -222,6 +349,7 @@ fn render() {
     for (name, width, height) in [
         ("home", 1180, 780),
         ("small", 760, 600),
+        ("handwriting", 760, 540),
         ("lists", 1180, 780),
         ("dashboard", 1180, 780),
         ("dashboard_progress", 1180, 780),
@@ -280,7 +408,15 @@ fn render() {
                 app.show_word(crate::reference::local_matches("食べる").remove(0));
                 app.open(Dialog::Conjugations);
             }
-            "lists" => app.go(Page::List(1)),
+            "handwriting" => {
+                app.open(Dialog::Handwriting(Box::new(handwriting::Pad::preview(
+                    &ctx,
+                ))));
+            }
+            "lists" => {
+                app.dialog = None;
+                app.go(Page::List(1));
+            }
             "dashboard" | "dashboard_small" => app.go(Page::Dashboard),
             "dashboard_sentences" => {
                 app.sentence_tab = true;
@@ -364,7 +500,10 @@ fn render() {
             );
             out.textures_delta.clear();
         }
-        if name.starts_with("conjugations") {
+        if name == "handwriting" {
+            let pad = ctx.read_response(Id::unique("ink canvas")).unwrap().rect;
+            assert!(pad.left() > 0. && pad.bottom() < height as f32 - 100.);
+        } else if name.starts_with("conjugations") {
             assert!(
                 pixels
                     .iter()
