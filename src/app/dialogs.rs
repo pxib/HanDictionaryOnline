@@ -77,7 +77,7 @@ impl App {
                 );
                 description(
                     ui,
-                    "Search with Ctrl+K. Submitted searches go to Jisho.org. View more sentences searches Tatoeba.org. The last 30 successful lookups, lists and quiz totals stay on this device.",
+                    "Search with Ctrl+K. Submitted searches go to Jisho.org. View more sentences searches Tatoeba.org. Recent searches, lists and FSRS learning progress stay on this device.",
                 );
                 description(
                     ui,

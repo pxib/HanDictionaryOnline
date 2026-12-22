@@ -222,6 +222,16 @@ fn render() {
         ("home", 1180, 780),
         ("small", 760, 600),
         ("lists", 1180, 780),
+        ("dashboard", 1180, 780),
+        ("dashboard_progress", 1180, 780),
+        ("dashboard_small", 760, 780),
+        ("dashboard_sentences", 1180, 780),
+        ("reconstruction", 760, 650),
+        ("context_reading", 1180, 780),
+        ("automatic", 760, 620),
+        ("sentence_answer", 760, 760),
+        ("listening", 1180, 780),
+        ("kanji", 760, 740),
         ("quiz", 1180, 780),
         ("save", 1180, 780),
         ("results", 1180, 780),
@@ -270,12 +280,58 @@ fn render() {
                 app.open(Dialog::Conjugations);
             }
             "lists" => app.go(Page::List(1)),
-            "quiz" => {
-                app.go(Page::Quiz);
-                app.quiz = Some(Quiz::new(
-                    "Food & drink".into(),
-                    app.library.lists[1].words.clone(),
-                ));
+            "dashboard" | "dashboard_small" => app.go(Page::Dashboard),
+            "dashboard_sentences" => {
+                app.sentence_tab = true;
+                app.go(Page::Dashboard);
+            }
+            "context_reading" | "reconstruction" | "sentence_answer" | "automatic" => {
+                app.library.automatic_check = name == "automatic";
+                app.skill = if name == "reconstruction" {
+                    Skill::Reconstruction
+                } else {
+                    Skill::ContextReading
+                };
+                app.start(0);
+                if name == "automatic" {
+                    app.quiz.as_mut().unwrap().questions[0]
+                        .exercise
+                        .as_mut()
+                        .unwrap()
+                        .input = "よる".into();
+                }
+                if name == "sentence_answer" {
+                    app.quiz.as_mut().unwrap().questions[0]
+                        .exercise
+                        .as_mut()
+                        .unwrap()
+                        .revealed = true;
+                }
+            }
+            "dashboard_progress" => {
+                let now = chrono::Local::now();
+                let targets = Target::collect(app.library.lists.iter().flat_map(|l| &l.words));
+                for (i, target) in targets.iter().take(71).enumerate() {
+                    let days = [0, 3, 5, 0, 2, 3, 6, 1, 2, 0, 4][i % 11];
+                    app.library
+                        .learning
+                        .answer(
+                            target.skill,
+                            &target.id,
+                            i % 13 != 0,
+                            now - chrono::Days::new(days),
+                        )
+                        .unwrap();
+                }
+                app.go(Page::Dashboard);
+            }
+            "listening" | "kanji" | "quiz" => {
+                app.skill = match name {
+                    "listening" => Skill::Listening,
+                    "kanji" => Skill::KanjiReading,
+                    _ => Skill::Meaning,
+                };
+                app.start(1);
             }
             "save" => {
                 app.go(Page::Dictionary);
@@ -783,4 +839,467 @@ fn deconjugation_breakdown_is_visible_only_for_matched_entries() {
     );
     assert!(library.add(0, local));
     assert!(library.lists[0].words[0].inflection.is_none());
+}
+
+fn click_text(ctx: &Context, app: &mut App, label: &str) {
+    let mut out = render_frame(ctx, app, 1180, 780, vec![]);
+    let p = visible_text(&out, label)
+        .unwrap_or_else(|| panic!("Missing {label}"))
+        .center();
+    out.textures_delta.clear();
+    click(ctx, app, p.x, p.y);
+}
+
+#[test]
+fn legacy_library_daily_review_and_partial_quiz_persist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library.json");
+    let mut data = serde_json::to_value(Library::default()).unwrap();
+    data.as_object_mut().unwrap().remove("learning");
+    data["quizzes"] = 12.into();
+    data["correct"] = 51.into();
+    data["answered"] = 60.into();
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, path.clone());
+    assert!(!app.read_error);
+    assert!(app.library.learning.cards.is_empty());
+    let now = chrono::Local::now();
+    app.library
+        .learning
+        .answer(
+            Skill::Recognition,
+            "猫",
+            false,
+            now - chrono::Duration::hours(1),
+        )
+        .unwrap();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Dashboard");
+    click_text(&ctx, &mut app, "Review 1");
+    let q = &app.quiz.as_ref().unwrap().questions[0];
+    assert_eq!(q.skill, Skill::Recognition);
+    assert_eq!(q.choices[q.answer], "猫");
+    click_text(&ctx, &mut app, "猫");
+    let loaded = Library::load(&path).unwrap();
+    assert_eq!(serde_json::to_value(&loaded.lists).unwrap(), data["lists"]);
+    assert_eq!(
+        (loaded.quizzes, loaded.correct, loaded.answered),
+        (12, 51, 60)
+    );
+    let card = loaded.learning.get(Skill::Recognition, "猫").unwrap();
+    assert_eq!(card.counts.answered, 2);
+    assert!(!card.ready(now));
+    click_text(&ctx, &mut app, "Dashboard");
+    click_text(&ctx, &mut app, "Resume quiz");
+    click_text(&ctx, &mut app, "See results");
+    let loaded = Library::load(&path).unwrap();
+    assert_eq!(
+        (loaded.quizzes, loaded.correct, loaded.answered),
+        (13, 52, 61)
+    );
+    assert_eq!(
+        loaded
+            .learning
+            .get(Skill::Recognition, "猫")
+            .unwrap()
+            .counts
+            .answered,
+        2
+    );
+}
+
+fn listening_quiz(ctx: &Context, path: PathBuf) -> App {
+    let mut app = App::new(ctx, path);
+    app.library.lists.truncate(1);
+    app.library.lists[0].words.truncate(1);
+    app.library.tts_layers = audio::TtsLayers::WindowsOnly;
+    app.skill = Skill::Listening;
+    app.start(0);
+    frame(ctx, &mut app, 1180, 780, vec![]);
+    app
+}
+
+#[test]
+fn listening_requires_success_and_skip_does_not_grade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = listening_quiz(&ctx, tmp.path().join("test.json"));
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&output, "猫").is_none() && visible_text(&output, "ねこ").is_none());
+    output.textures_delta.clear();
+    click_text(&ctx, &mut app, "Cat");
+    assert!(app.quiz.as_ref().unwrap().questions[0].pick.is_none());
+    app.quiz.as_mut().unwrap().questions[0].playback = Playback::Failed;
+    click_text(&ctx, &mut app, "Cat");
+    assert!(app.quiz.as_ref().unwrap().questions[0].pick.is_none());
+    click_text(&ctx, &mut app, "Skip");
+    assert!(app.library.learning.history.is_empty());
+    assert_eq!(app.library.quizzes, 0);
+    assert_eq!(app.page, Page::Dashboard);
+    click_text(&ctx, &mut app, "Listening");
+    assert_eq!(
+        app.quiz.as_ref().unwrap().questions[0].skill,
+        Skill::Listening
+    );
+    app.quiz.as_mut().unwrap().questions[0].playback = Playback::Heard;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Cat");
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
+    assert_eq!(app.library.learning.cards[&Skill::Listening].len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an installed Japanese voice and audio device"]
+fn live_listening_exercise() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = listening_quiz(&ctx, tmp.path().join("test.json"));
+    click_text(&ctx, &mut app, "Play audio");
+    let started = Instant::now();
+    while app.pronunciation.is_some() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+    }
+    assert!(app.quiz.as_ref().unwrap().questions[0].playback == Playback::Heard);
+    click_text(&ctx, &mut app, "Cat");
+    click_text(&ctx, &mut app, "See results");
+    assert_eq!(Library::load(&app.path).unwrap().correct, 1);
+}
+
+fn sentence_app(ctx: &Context, path: PathBuf) -> App {
+    let mut app = App::new(ctx, path);
+    app.library.lists.clear();
+    app.library.sentences.push(crate::sentences::Pinned::new(
+        &Word::new("猫", "ねこ", "Cat", "Noun"),
+        crate::sentences::Example::local("猫が魚を食べました。", "The cat ate fish.", ""),
+    ));
+    app.library.tts_layers = audio::TtsLayers::WindowsOnly;
+    app.go(Page::Dashboard);
+    frame(ctx, &mut app, 1180, 780, vec![]);
+    click_text(ctx, &mut app, "Sentences");
+    app
+}
+
+#[test]
+fn sentence_recall_requires_grading_and_shares_daily_reviews() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    click_text(&ctx, &mut app, "Missing word");
+    let mut out = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&out, "【　　　】が魚を食べました。").is_some());
+    assert!(visible_text(&out, "猫が魚を食べました。").is_none());
+    out.textures_delta.clear();
+    click_text(&ctx, &mut app, "Show answer");
+    assert!(app.library.learning.history.is_empty());
+    click_text(&ctx, &mut app, "1   Again");
+    let saved = Library::load(&app.path).unwrap();
+    let q = &app.quiz.as_ref().unwrap().questions[0];
+    assert!(saved.learning.get(Skill::Context, &q.id).unwrap().weak());
+    assert!(
+        saved
+            .learning
+            .get(Skill::Meaning, &crate::sentences::word_id(&q.word))
+            .is_none()
+    );
+    click_text(&ctx, &mut app, "See results");
+    click_text(&ctx, &mut app, "Retry missed");
+    assert!(
+        !app.quiz.as_ref().unwrap().questions[0]
+            .exercise
+            .as_ref()
+            .unwrap()
+            .revealed
+    );
+    click_text(&ctx, &mut app, "Show answer");
+    click_text(&ctx, &mut app, "2   Got it");
+    click_text(&ctx, &mut app, "See results");
+    click_text(&ctx, &mut app, "Dashboard");
+    assert_eq!(
+        app.library
+            .learning
+            .history
+            .values()
+            .map(|h| h.answered)
+            .sum::<u64>(),
+        2
+    );
+    let pool = app.examples.pool(&app.library, None);
+    let t = pool.iter().find(|t| t.skill == Skill::Dictation).unwrap();
+    let id = t.id.clone();
+    app.library
+        .learning
+        .answer(
+            Skill::Dictation,
+            &id,
+            false,
+            chrono::Local::now() - chrono::Duration::hours(1),
+        )
+        .unwrap();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Review 1");
+    assert_eq!(
+        app.quiz.as_ref().unwrap().questions[0].skill,
+        Skill::Dictation
+    );
+    let mut out = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    for hidden in [
+        "猫が魚を食べました。",
+        "The cat ate fish.",
+        "Show answer",
+        "2   Got it",
+    ] {
+        assert!(visible_text(&out, hidden).is_none());
+    }
+    out.textures_delta.clear();
+    click_text(&ctx, &mut app, "Skip");
+    assert_eq!(
+        app.library
+            .learning
+            .get(Skill::Dictation, &id)
+            .unwrap()
+            .counts
+            .answered,
+        1
+    );
+}
+
+#[test]
+fn reconstruct_tiles_and_accept_alternate_word_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    click_text(&ctx, &mut app, "Reconstruction");
+    for name in ["猫", "Undo", "魚を", "猫", "が", "食べました。"] {
+        click_text(&ctx, &mut app, name);
+    }
+    let exercise = app.quiz.as_ref().unwrap().questions[0]
+        .exercise
+        .as_ref()
+        .unwrap();
+    assert_eq!(exercise.assembled(), "魚を猫が食べました。");
+    click_text(&ctx, &mut app, "Show answer");
+    click_text(&ctx, &mut app, "2   Got it");
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an installed Japanese speech voice and audio device"]
+fn live_sentence_dictation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    click_text(&ctx, &mut app, "Dictation");
+    click_text(&ctx, &mut app, "Play audio");
+    assert!(
+        matches!(app.pronunciation.as_ref().map(|p|&p.utterance),Some(audio::Utterance::Sentence(ja)) if ja=="猫が魚を食べました。")
+    );
+    let start = Instant::now();
+    while app.pronunciation.is_some() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+    }
+    click_text(&ctx, &mut app, "Show answer");
+    click_text(&ctx, &mut app, "2   Got it");
+    assert_eq!(
+        Library::load(&app.path).unwrap().learning.cards[&Skill::Dictation].len(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires Tatoeba network access"]
+fn live_tatoeba_offline_practice() {
+    let ctx = Context::default();
+    let result = crate::tatoeba::fetch(crate::tatoeba::search_url("猫"), ctx)
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    let example = result
+        .data
+        .iter()
+        .find_map(crate::sentences::Example::online)
+        .expect("direct English translation");
+    let mut library = Library::default();
+    let anchor = library.lists[0].words[0].clone();
+    library.lists.clear();
+    library
+        .sentences
+        .push(crate::sentences::Pinned::new(&anchor, example));
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library.json");
+    library.save(&path).unwrap();
+    let loaded = Library::load(&path).unwrap();
+    let mut bank = crate::sentences::Catalog::default();
+    let pool = bank.pool(&loaded, None);
+    assert!(pool.iter().any(|t| t.skill == Skill::Comprehension
+        && t.example.unwrap().translations[0][1].contains("Tatoeba #")));
+}
+
+#[test]
+fn embedded_sentences_are_available_without_network() {
+    let mut library = Library::default();
+    library.lists[0].words.push(data::featured()[0].0.clone());
+    let mut bank = crate::sentences::Catalog::default();
+    let pool = bank.pool(&library, None);
+    for skill in Skill::SENTENCES {
+        assert!(
+            pool.iter()
+                .any(|t| t.skill == skill && t.example.unwrap().translations[0][1] == "Kotoba"),
+            "Missing {skill:?}"
+        );
+    }
+    if !crate::reference::available() {
+        let count = pool
+            .iter()
+            .filter(|t| t.skill == Skill::Comprehension)
+            .count();
+        assert_eq!(count, 12);
+    }
+}
+
+#[test]
+fn automatic_grading_persists_and_accepting_an_alternative_replaces_the_miss() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    click_text(&ctx, &mut app, "Missing word");
+    assert!(!app.library.automatic_check);
+    click_text(&ctx, &mut app, "Automatic check");
+    assert!(Library::load(&app.path).unwrap().automatic_check);
+    click_text(&ctx, &mut app, "Check answer");
+    assert!(app.library.learning.history.is_empty());
+    let q = &mut app.quiz.as_mut().unwrap().questions[0];
+    let id = q.id.clone();
+    q.exercise.as_mut().unwrap().input = "小猫".into();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Check answer");
+    assert_eq!(app.quiz.as_ref().unwrap().questions[0].pick, Some(0));
+    assert!(
+        app.library
+            .learning
+            .get(Skill::Context, &id)
+            .unwrap()
+            .weak()
+    );
+    click_text(&ctx, &mut app, "Count as correct");
+    let saved = Library::load(&app.path).unwrap();
+    let card = saved.learning.get(Skill::Context, &id).unwrap();
+    assert_eq!((card.counts.answered, card.counts.correct), (1, 1));
+    assert!(!card.weak());
+    assert!(card.retry_at.is_none());
+    let stats = saved.learning.history.values().next().unwrap();
+    assert_eq!((stats.answered, stats.correct), (1, 1));
+    click_text(&ctx, &mut app, "See results");
+    assert_eq!((app.library.answered, app.library.correct), (1, 1));
+    click_text(&ctx, &mut app, "Practice again");
+    let q = &mut app.quiz.as_mut().unwrap().questions[0];
+    q.exercise.as_mut().unwrap().input = " ネコ！".into();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Check answer");
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
+    let counts = &app
+        .library
+        .learning
+        .get(Skill::Context, &id)
+        .unwrap()
+        .counts;
+    assert_eq!((counts.answered, counts.correct), (2, 2));
+    app.go(Page::Settings);
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Automatic check");
+    assert!(!Library::load(&app.path).unwrap().automatic_check);
+}
+
+#[test]
+fn automatic_translation_accepts_all_references_and_keeps_audio_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    app.library.automatic_check = true;
+    app.library.sentences[0]
+        .example
+        .translations
+        .push(["A cat ate a fish.".into(), "Test".into()]);
+    click_text(&ctx, &mut app, "Sentence listening");
+    let q = &mut app.quiz.as_mut().unwrap().questions[0];
+    q.exercise.as_mut().unwrap().input = "A CAT ate  a fish!".into();
+    let mut out = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&out, "Check answer").is_none());
+    out.textures_delta.clear();
+    app.quiz.as_mut().unwrap().questions[0].playback = Playback::Heard;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Check answer");
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
+}
+
+#[test]
+fn reconstruction_check_requires_all_tiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    app.library.automatic_check = true;
+    click_text(&ctx, &mut app, "Reconstruction");
+    click_text(&ctx, &mut app, "猫");
+    click_text(&ctx, &mut app, "Check answer");
+    assert!(app.library.learning.history.is_empty());
+    for tile in ["が", "魚を", "食べました。"] {
+        click_text(&ctx, &mut app, tile);
+    }
+    click_text(&ctx, &mut app, "Check answer");
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
+}
+
+#[test]
+fn automatic_dictation_waits_for_readings_and_enter_grades_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    app.library.automatic_check = true;
+    click_text(&ctx, &mut app, "Dictation");
+    app.quiz.as_mut().unwrap().questions[0].playback = Playback::Heard;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Type the Japanese sentence");
+    let answer = if crate::reference::available() {
+        "ネコが魚をたべました"
+    } else {
+        "猫が魚を食べました"
+    };
+    frame(&ctx, &mut app, 1180, 780, vec![Event::Text(answer.into())]);
+    let start = Instant::now();
+    while !app.sentence_links.prepare(&ctx, "猫が魚を食べました。") {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frame(
+        &ctx,
+        &mut app,
+        1180,
+        780,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }],
+    );
+    for _ in 0..3 {
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+    }
+    let quiz = app.quiz.as_ref().unwrap();
+    assert_eq!(quiz.questions[0].pick, Some(1));
+    assert_eq!(quiz.index, 0);
+    assert_eq!(
+        app.library
+            .learning
+            .history
+            .values()
+            .map(|c| c.answered)
+            .sum::<u64>(),
+        1
+    );
 }

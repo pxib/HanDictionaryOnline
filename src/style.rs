@@ -841,6 +841,7 @@ pub fn panel(ui: &Ui, r: Rect) {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Dashboard,
     Book,
     Lists,
     Quiz,
@@ -876,6 +877,16 @@ pub fn icon(ui: &Ui, icon: Icon, pos: Pos2, size: f32, c: Color32) {
         p.circle_stroke(point(x, y), r * factor, stroke);
     };
     match icon {
+        Icon::Dashboard => {
+            for (x, y) in [(3., 3.), (13., 3.), (3., 13.), (13., 13.)] {
+                p.rect_stroke(
+                    Rect::from_min_size(point(x, y), vec2(7., 7.) * factor),
+                    1,
+                    stroke,
+                    StrokeKind::Middle,
+                );
+            }
+        }
         Icon::Speaker => {
             path(&[
                 (3., 9.),

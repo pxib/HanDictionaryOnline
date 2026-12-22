@@ -102,6 +102,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dictation_accepts_mixed_ruby_and_original_text() {
+        let text = "猫が魚を食べました。";
+        let mut links = SentenceLinks::default();
+        links.cache.insert(text.into(), lookup(text));
+        assert!(links.matches_transcript(text, "ねこが魚をたべました"));
+        assert!(links.matches_transcript(text, "ネコ が さかなをたべました。"));
+        assert!(!links.matches_transcript(text, "ねこがにくをたべました"));
+    }
+
+    #[test]
     fn ruby_matches_inflected_spelling() {
         if !crate::reference::available() {
             return;
@@ -263,13 +273,39 @@ fn layout_row(
 }
 
 impl SentenceLinks {
-    pub(super) fn layout(
-        &mut self,
-        ui: &Ui,
-        sentence: &str,
-        base_font: FontId,
-        width: f32,
-    ) -> SentenceLayout {
+    /// Accept the original spelling or the displayed kana for each ruby span.
+    /// A missing or ambiguous reading simply leaves the learner to compare.
+    pub(super) fn matches_transcript(&self, sentence: &str, input: &str) -> bool {
+        use crate::sentences::normalize;
+        let normalized = normalize(input);
+        if normalize(sentence) == normalized {
+            return true;
+        }
+        let Some(words) = self.cache.get(sentence) else {
+            return false;
+        };
+        let mut rest = normalized.as_str();
+        let chars: Vec<_> = sentence.chars().collect();
+        let mut cursor = 0;
+        for (range, ruby) in words.iter().flat_map(|w| &w.ruby) {
+            let prefix = normalize(&chars[cursor..range.start].iter().collect::<String>());
+            let written = normalize(&chars[range.clone()].iter().collect::<String>());
+            let Some(tail) = rest.strip_prefix(&prefix) else {
+                return false;
+            };
+            let Some(tail) = tail
+                .strip_prefix(&written)
+                .or_else(|| tail.strip_prefix(&normalize(ruby)))
+            else {
+                return false;
+            };
+            rest = tail;
+            cursor = range.end;
+        }
+        rest == normalize(&chars[cursor..].iter().collect::<String>())
+    }
+
+    fn poll(&mut self) {
         if let Some((sentence, pending)) = &self.pending {
             match pending.try_recv() {
                 Ok(words) => {
@@ -283,6 +319,36 @@ impl SentenceLinks {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+
+    /// Start the same lookup used by the renderer without displaying the
+    /// Japanese transcript during a listening question.
+    pub(super) fn prepare(&mut self, ctx: &Context, sentence: &str) -> bool {
+        self.poll();
+        if !crate::reference::available() || self.cache.contains_key(sentence) {
+            return true;
+        }
+        if self.pending.is_none() {
+            let (send, receive) = mpsc::channel();
+            let query = sentence.to_owned();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(lookup(&query));
+                ctx.request_repaint();
+            });
+            self.pending = Some((sentence.to_owned(), receive));
+        }
+        false
+    }
+
+    pub(super) fn layout(
+        &mut self,
+        ui: &Ui,
+        sentence: &str,
+        base_font: FontId,
+        width: f32,
+    ) -> SentenceLayout {
+        self.poll();
         use wana_kana::IsJapaneseChar;
         let annotations = self
             .cache
@@ -396,6 +462,22 @@ impl SentenceLinks {
         layout: &SentenceLayout,
         area: Rect,
     ) -> Option<Word> {
+        self.draw(ui, origin, layout, area, true)
+    }
+
+    /// Furigana help during comprehension must not reveal dictionary glosses.
+    pub(super) fn paint_prompt(&mut self, ui: &mut Ui, layout: &SentenceLayout, area: Rect) {
+        self.draw(ui, area.min, layout, area, false);
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        origin: Pos2,
+        layout: &SentenceLayout,
+        area: Rect,
+        interactive: bool,
+    ) -> Option<Word> {
         let clip = area.intersect(ui.clip_rect());
         let painter = ui.painter().with_clip_rect(clip);
         let id = ui.next_auto_id();
@@ -415,22 +497,17 @@ impl SentenceLinks {
             let bounds = Rect::from_min_size(origin, layout.size).intersect(clip);
             let response = ui.interact(bounds, id, egui::Sense::hover());
             if ui.is_rect_visible(bounds) && crate::reference::available() {
-                if self.pending.is_none() {
-                    let (send, receive) = mpsc::channel();
-                    let sentence = sentence.clone();
-                    let query = sentence.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let _ = send.send(lookup(&query));
-                        ctx.request_repaint();
-                    });
-                    self.pending = Some((sentence, receive));
+                if self.prepare(ui.ctx(), sentence) {
+                    ui.ctx().request_repaint();
                 }
                 response.on_hover_text("Looking up words…");
             }
             return None;
         };
 
+        if !interactive {
+            return None;
+        }
         let mut selected = None;
         for (row_index, line) in layout.rows.iter().enumerate() {
             let Some(row) = line.galley.rows.first() else {

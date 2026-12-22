@@ -173,7 +173,7 @@ impl Entry {
     }
 }
 
-fn find(term: &str, reading: &str, meaning: &str) -> Option<Entry> {
+pub(crate) fn find(term: &str, reading: &str, meaning: &str) -> Option<Entry> {
     let mut entries = records::<Entry>(term);
     entries.retain(|e| e.matches(term, reading));
     // Do not infer a reading for a handwritten flashcard with ambiguous kanji.
@@ -511,6 +511,14 @@ fn romaji_preserves_lexical_words_and_mixed_expressions() {
     ] {
         assert_eq!(segmented_romaji(term, reading), expected, "{term}");
     }
+}
+
+/// Include readings beyond the first spelling/reading pair returned by search.
+pub(crate) fn readings_for(term: &str) -> impl Iterator<Item = String> + '_ {
+    records::<Entry>(term)
+        .into_iter()
+        .flat_map(|e| e.forms)
+        .filter_map(move |[spelling, reading]| (spelling == term).then_some(reading))
 }
 
 pub fn local_matches(q: &str) -> Vec<Word> {

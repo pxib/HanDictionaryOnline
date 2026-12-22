@@ -6,9 +6,11 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+mod dashboard;
 mod details;
 mod dialogs;
 mod sentence_links;
+mod sentence_quiz;
 mod study;
 #[cfg(test)]
 mod tests;
@@ -16,13 +18,15 @@ use crate::{
     audio,
     data::{self, Library, List, Word},
     dictionary,
-    quiz::Quiz,
+    learning::Skill,
+    quiz::{Playback, Quiz, Target},
     style::{ButtonStyle::*, *},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
     Dictionary,
+    Dashboard,
     Lists,
     List(usize),
     Quiz,
@@ -64,10 +68,13 @@ pub struct App {
     dialog: Option<Dialog>,
     fields: [String; 3],
     quiz: Option<Quiz>,
+    skill: Skill,
     filter: String,
     trail: Vec<details::WordPage>,
     next_detail_id: u64,
     sentence_links: sentence_links::SentenceLinks,
+    examples: crate::sentences::Catalog,
+    sentence_tab: bool,
 }
 
 impl App {
@@ -107,10 +114,13 @@ impl App {
             dialog: None,
             fields: Default::default(),
             quiz: None,
+            skill: Skill::default(),
             filter: String::new(),
             trail: vec![],
             next_detail_id: 0,
             sentence_links: Default::default(),
+            examples: Default::default(),
+            sentence_tab: false,
         }
     }
     fn save(&mut self) {
@@ -281,18 +291,30 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.poll();
         if let Some(pending) = &self.pronunciation {
-            match pending.result.try_recv() {
-                Ok(result) => {
-                    self.pronunciation = None;
-                    if let Err(message) = result {
-                        self.notify(message);
-                    }
-                }
+            let finished = match pending.result.try_recv() {
+                Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.pronunciation = None;
-                    self.notify("Pronunciation unavailable");
+                    Some(Err("Pronunciation unavailable".into()))
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = finished {
+                self.pronunciation = None;
+                if let Some(q) = self
+                    .quiz
+                    .as_mut()
+                    .and_then(|quiz| quiz.questions.get_mut(quiz.index))
+                    && q.playback == Playback::Waiting
+                {
+                    q.playback = if result.is_ok() {
+                        Playback::Heard
+                    } else {
+                        Playback::Failed
+                    };
+                }
+                if let Err(message) = result {
+                    self.notify(message);
+                }
             }
         }
         let ctx = ui.ctx().clone();
@@ -330,7 +352,10 @@ impl App {
             .id_salt((
                 self.page,
                 &self.searched,
-                self.quiz.as_ref().map(|q| q.index),
+                self.quiz
+                    .as_ref()
+                    .filter(|_| self.page == Page::Quiz)
+                    .map(|q| q.index),
                 self.trail.last().map(|p| p.id),
             ))
             .auto_shrink([false, false])
@@ -345,6 +370,7 @@ impl App {
                 match self.page {
                     Page::Dictionary if self.searched.is_empty() => self.home(ui),
                     Page::Dictionary => self.results(ui),
+                    Page::Dashboard => self.dashboard(ui),
                     Page::Lists => self.lists(ui, false),
                     Page::List(i) => self.list(ui, i),
                     Page::Quiz => self.quiz_page(ui),
@@ -386,21 +412,30 @@ impl App {
             self.go(Page::Dictionary);
             self.clear();
         }
-        let mut x = r.center().x - 180.;
+        let compact = r.width() < 910.;
+        let mut x = if compact {
+            left.x + 151.
+        } else {
+            r.center().x - 273.
+        };
         for (page, name, i, w) in [
             (Page::Dictionary, "Dictionary", Icon::Book, 114.),
+            (Page::Dashboard, "Dashboard", Icon::Dashboard, 124.),
             (Page::Lists, "My lists", Icon::Lists, 94.),
             (Page::Quiz, "Quiz", Icon::Quiz, 72.),
         ] {
             let active =
                 self.page == page || (page == Page::Lists && matches!(self.page, Page::List(_)));
+            let w = if compact { w - 20. } else { w };
             let tab = rect(pos2(x, r.top()), w, r.height());
             let response = hit(ui, tab);
             let color = hover_color(&response, if active { RED } else { MUTED }, RED);
-            icon(ui, i, tab.left_center() + vec2(13., 0.), 20., color);
+            if !compact {
+                icon(ui, i, tab.left_center() + vec2(13., 0.), 20., color);
+            }
             text(
                 ui,
-                tab.left_center() + vec2(31., 0.),
+                tab.left_center() + vec2(if compact { 6. } else { 31. }, 0.),
                 name,
                 bold(16.),
                 color,
@@ -412,15 +447,29 @@ impl App {
             if response.clicked() {
                 self.go(page);
             }
-            x += w + 26.;
+            x += w + if compact { 6. } else { 18. };
         }
         let right = r.right_center() - vec2(margin, 0.);
-        let wide = r.width() >= 1000.;
-        let settings = rect(right - vec2(if wide { 258. } else { 190. }, 18.), 103., 36.);
+        let wide = r.width() >= 1030.;
+        let settings = rect(
+            right
+                - vec2(
+                    if wide {
+                        258.
+                    } else if compact {
+                        126.
+                    } else {
+                        190.
+                    },
+                    18.,
+                ),
+            if compact { 36. } else { 103. },
+            36.,
+        );
         if button(
             ui,
             settings,
-            "Settings",
+            if compact { "" } else { "Settings" },
             Some(Icon::Settings),
             if self.page == Page::Settings {
                 Outline
@@ -514,25 +563,23 @@ impl App {
         let p = r.min + vec2(24., 0.);
         text(ui, p + vec2(0., 27.), "TTS layers", bold(19.), INK);
         let previous = self.library.tts_layers;
-        ui.scope_builder(
-            UiBuilder::new().max_rect(rect(p + vec2(0., 48.), r.width() - 48., 36.)),
-            |ui| {
-                ui.style_mut().override_font_id = Some(font(16.));
-                ui.spacing_mut().interact_size.y = 30.;
-                egui::ComboBox::from_id_salt("tts layers")
-                    .selected_text(self.library.tts_layers.label())
-                    .width((r.width() - 48.).min(370.))
-                    .show_ui(ui, |ui| {
-                        for layers in audio::TtsLayers::ALL {
-                            ui.selectable_value(
-                                &mut self.library.tts_layers,
-                                layers,
-                                layers.label(),
-                            );
-                        }
-                    });
-            },
-        );
+        {
+            let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect(
+                p + vec2(0., 48.),
+                r.width() - 48.,
+                36.,
+            )));
+            ui.style_mut().override_font_id = Some(font(16.));
+            ui.spacing_mut().interact_size.y = 30.;
+            egui::ComboBox::from_id_salt("tts layers")
+                .selected_text(self.library.tts_layers.label())
+                .width((r.width() - 48.).min(370.))
+                .show_ui(ui, |ui| {
+                    for layers in audio::TtsLayers::ALL {
+                        ui.selectable_value(&mut self.library.tts_layers, layers, layers.label());
+                    }
+                });
+        }
         if previous != self.library.tts_layers {
             self.save();
         }
@@ -540,6 +587,25 @@ impl App {
             ui,
             p + vec2(0., 102.),
             "Edge TTS uses an online Japanese neural voice.",
+            font(15.),
+            MUTED,
+        );
+        ui.add_space(16.);
+        let r = row(ui, 114.);
+        panel(ui, r);
+        let p = r.min + vec2(24., 0.);
+        text(ui, p + vec2(0., 25.), "Sentence practice", bold(19.), INK);
+        if sentence_quiz::check_toggle(
+            ui,
+            rect(p + vec2(0., 40.), 200., 32.),
+            &mut self.library.automatic_check,
+        ) {
+            self.save();
+        }
+        fit(
+            ui,
+            rect(p + vec2(0., 74.), r.width() - 48., 28.),
+            "Check submitted answers against saved examples. You can accept other valid answers.",
             font(15.),
             MUTED,
         );
@@ -867,11 +933,11 @@ impl App {
         if button(
             &mut side,
             quiz,
-            "Practice with a quiz",
-            Some(Icon::Quiz),
+            "Learning dashboard",
+            Some(Icon::Dashboard),
             Primary,
         ) {
-            self.go(Page::Quiz);
+            self.go(Page::Dashboard);
         }
         ui.add_space((primary.min_rect().bottom() - area.bottom()).max(0.));
         if !self.library.recent.is_empty() {

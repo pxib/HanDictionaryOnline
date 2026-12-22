@@ -17,6 +17,8 @@ percent-encoding = "2"
 wana_kana = "4"
 unicode-normalization = "0.1"
 rand = "0.9"
+fsrs = "7.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 directories = "6"
 tempfile = "3"

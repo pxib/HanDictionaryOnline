@@ -20,6 +20,49 @@ pub(super) struct WordPage {
 }
 
 impl App {
+    fn pin_example(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        word: &Word,
+        ja: &str,
+        make: impl FnOnce() -> Option<crate::sentences::Example>,
+    ) {
+        let index = self
+            .library
+            .sentences
+            .iter()
+            .position(|s| s.example.ja == ja);
+        let response = hit(ui, r);
+        let (symbol, color, hint) = if index.is_some() {
+            (Icon::Check, GREEN, "Unpin from sentence practice")
+        } else {
+            (Icon::Plus, MUTED, "Pin for offline sentence practice")
+        };
+        icon(
+            ui,
+            symbol,
+            r.center(),
+            18.,
+            hover_color(&response, color, RED),
+        );
+        if response.on_hover_text(hint).clicked() {
+            if let Some(index) = index {
+                self.library.sentences.remove(index);
+                self.notify("Sentence unpinned");
+            } else if let Some(example) = make().filter(|e| e.valid()) {
+                self.library
+                    .sentences
+                    .push(crate::sentences::Pinned::new(word, example));
+                self.sentence_tab = true;
+                self.notify("Pinned to Dashboard · Sentences");
+            } else {
+                self.notify("Practice requires a translated sentence of up to 120 characters.");
+                return;
+            }
+            self.save();
+        }
+    }
     pub(super) fn conjugation_dialog(&mut self, ctx: &Context) {
         let Some(state) = self.trail.last_mut() else {
             return;
@@ -145,13 +188,15 @@ impl App {
                             card(ui, |ui| {
                                 let en = sentence.translations.iter().find(|t| t.lang.as_deref() == Some("eng")).unwrap();
                                 let galley = self.sentence_links.layout(ui, &sentence.text, jp(19.),
-                                    (ui.available_width() - 64.).max(1.));
+                                    (ui.available_width() - 96.).max(1.));
                                 let area = row(ui, galley.size.y.max(29.));
-                                let sentence_area = rect(area.min, (area.width() - 64.).max(1.), area.height());
+                                let sentence_area = rect(area.min, (area.width() - 96.).max(1.), area.height());
                                 if let Some(word) = self.sentence_links.paint(ui, area.min, &galley, sentence_area) {
                                     next = Some(word);
                                 }
                                 let action_y = (galley.first_base_center() - 14.5).max(0.);
+                                self.pin_example(ui,rect(area.right_top()-vec2(92.,-action_y),28.,29.),&state.details.word,&sentence.text,
+                                    || crate::sentences::Example::online(sentence));
                                 self.sentence_speaker(ui, rect(area.right_top() - vec2(60., -action_y), 28., 29.), &sentence.text);
                                 if button(ui, rect(area.right_top() - vec2(29., -action_y), 29., 29.), "", Some(Icon::Copy), Plain) {
                                     ctx.copy_text(format!("{}\n{}", sentence.text, en.text));
@@ -462,7 +507,7 @@ impl App {
                     Frame::new()
                         .inner_margin(egui::Margin {
                             left: 15,
-                            right: 32,
+                            right: 62,
                             top: 0,
                             bottom: 0,
                         })
@@ -499,6 +544,9 @@ impl App {
                         29.,
                     );
                     let resp = hit(ui, copy);
+                    self.pin_example(ui, copy.translate(vec2(-30., 0.)), word, ja, || {
+                        Some(crate::sentences::Example::local(ja, en, id))
+                    });
                     icon(
                         ui,
                         Icon::Copy,

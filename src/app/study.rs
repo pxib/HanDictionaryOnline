@@ -207,11 +207,45 @@ impl App {
             font(17.),
             INK,
         );
+        let mut details = Vec::new();
         if word.meanings.len() > 1 {
-            text(
+            details.push(format!("+ {} more", word.meanings.len() - 1));
+        }
+        if location.is_some() {
+            let now = chrono::Local::now();
+            for target in Target::collect(std::iter::once(word))
+                .iter()
+                .filter(|t| t.skill == self.skill)
+            {
+                if let Some(card) = target.progress(&self.library.learning) {
+                    let status = if card.ready(now) {
+                        "due now".into()
+                    } else if card.retry_at.is_some() {
+                        "retry soon".into()
+                    } else {
+                        format!("due {}", card.due.format("%b %-d"))
+                    };
+                    let label = if self.skill.is_kanji() {
+                        target.name()
+                    } else {
+                        self.skill.label()
+                    };
+                    let level = if card.mastered() {
+                        "mastered"
+                    } else if card.weak() {
+                        "weak"
+                    } else {
+                        "learning"
+                    };
+                    details.push(format!("{label}  ·  {level}  ·  {status}"));
+                }
+            }
+        }
+        if !details.is_empty() {
+            fit(
                 ui,
-                pos2(x, r.bottom() - 21.),
-                &format!("+ {} more", word.meanings.len() - 1),
+                rect(pos2(x, r.bottom() - 36.), width, 30.),
+                &details.join("     "),
                 font(13.),
                 MUTED,
             );
@@ -298,6 +332,9 @@ impl App {
             title(29.),
             INK,
         );
+        if quiz {
+            self.skill_picker(ui, head);
+        }
         if !quiz
             && button(
                 ui,
@@ -424,6 +461,7 @@ impl App {
         }
         ui.add_space(20.);
         let bar = row(ui, 42.);
+        self.skill_picker(ui, bar);
         edit(
             ui,
             rect(bar.min, 320., 42.),
@@ -466,11 +504,52 @@ impl App {
             );
         }
     }
-    fn start(&mut self, i: usize) {
-        let list = &self.library.lists[i];
-        self.quiz = Some(Quiz::new(list.name.clone(), list.words.clone()));
-        self.go(Page::Quiz);
+    fn skill_picker(&mut self, ui: &mut Ui, r: Rect) {
+        ui.scope_builder(
+            UiBuilder::new().max_rect(rect(r.right_center() - vec2(212., 18.), 212., 36.)),
+            |ui| {
+                ui.style_mut().override_font_id = Some(font(16.));
+                ui.spacing_mut().interact_size.y = 34.;
+                egui::ComboBox::from_id_salt("list exercise")
+                    .selected_text(self.skill.label())
+                    .width(211.)
+                    .show_ui(ui, |ui| {
+                        for skill in Skill::BASIC.into_iter().chain(Skill::SENTENCES) {
+                            ui.selectable_value(&mut self.skill, skill, skill.label());
+                        }
+                    });
+            },
+        );
     }
+
+    pub(super) fn start(&mut self, i: usize) {
+        use rand::seq::SliceRandom;
+        let list = &self.library.lists[i];
+        let pool = if self.skill.is_sentence() {
+            self.examples.pool(&self.library, Some(i))
+        } else {
+            Target::collect(list.words.iter())
+        };
+        let mut selected: Vec<_> = pool.iter().filter(|t| t.skill == self.skill).collect();
+        selected.shuffle(&mut rand::rng());
+        if self.skill.is_sentence() {
+            let now = chrono::Local::now();
+            selected.sort_by_cached_key(|t| {
+                crate::sentences::difficulty(t, &self.library.learning, now)
+            });
+            if selected.is_empty() {
+                self.notify("No matching examples. Pin a sentence from a word in this list.");
+                return;
+            }
+        }
+        let quiz = Quiz::build(
+            format!("{}   ·   {}", list.name, self.skill.label()),
+            &selected,
+            &pool,
+        );
+        self.begin(quiz);
+    }
+
     pub(super) fn quiz_page(&mut self, ui: &mut Ui) {
         let Some(quiz) = &mut self.quiz else {
             self.lists(ui, true);
@@ -490,7 +569,7 @@ impl App {
         let n = quiz.questions.len();
         fit(
             ui,
-            rect(top.min + vec2(155., 0.), top.width() - 330., 38.),
+            rect(top.min + vec2(155., 0.), top.width() - 265., 38.),
             &quiz.name,
             bold(19.),
             INK,
@@ -519,182 +598,412 @@ impl App {
             let score = quiz.score();
             let r = row(ui, 210.);
             panel(ui, r);
-            center(
+            let p = r.center_top();
+            center(ui, p + vec2(0., 46.), "Quiz complete", title(27.), INK);
+            let mut result = format!("{score} of {n} correct");
+            if quiz.skipped > 0 {
+                result.push_str(&format!("   ·   {} skipped", quiz.skipped));
+            }
+            center(ui, p + vec2(0., 96.), &result, bold(23.), GREEN);
+            if button(
                 ui,
-                r.center_top() + vec2(0., 46.),
-                "Quiz complete",
-                title(27.),
-                INK,
-            );
-            center(
-                ui,
-                r.center_top() + vec2(0., 96.),
-                &format!("{score} of {n} correct"),
-                bold(23.),
-                GREEN,
-            );
-            let again = button(
-                ui,
-                rect(r.center_top() + vec2(-182., 139.), 175., 45.),
+                rect(
+                    p + vec2(if score < n { -256. } else { -169. }, 139.),
+                    162.,
+                    45.,
+                ),
                 "Practice again",
                 None,
                 Outline,
-            );
-            let next = button(
+            ) {
+                quiz.retry(false);
+                return;
+            }
+            if score < n
+                && button(
+                    ui,
+                    rect(p + vec2(-81., 139.), 162., 45.),
+                    "Retry missed",
+                    None,
+                    Outline,
+                )
+            {
+                quiz.retry(true);
+                return;
+            }
+            if button(
                 ui,
-                rect(r.center_top() + vec2(7., 139.), 175., 45.),
-                if score < n {
-                    "Retry missed"
-                } else {
-                    "Choose a list"
-                },
-                None,
+                rect(p + vec2(if score < n { 94. } else { 7. }, 139.), 162., 45.),
+                "Dashboard",
+                Some(Icon::Dashboard),
                 Primary,
-            );
-            let missed = quiz.missed();
-            for w in &missed {
+            ) {
+                self.quiz = None;
+                self.go(Page::Dashboard);
+                return;
+            }
+            for q in quiz.questions.iter().filter(|q| q.pick != Some(q.answer)) {
                 ui.add_space(12.);
                 let r = row(ui, 72.);
                 panel(ui, r);
                 if hit(ui, r).on_hover_text("Open word page").clicked() {
-                    self.show_word(w.clone());
+                    let word = q.word.clone();
+                    self.show_word(word);
                     return;
                 }
-                furigana(
+                text(
                     ui,
-                    rect(r.min + vec2(20., 0.), r.width() * 0.4, 72.),
-                    &w.term,
-                    &w.reading,
-                    24.,
-                    INK,
-                    FuriganaLayout::Left,
+                    r.left_center() + vec2(20., 0.),
+                    q.skill.label(),
+                    bold(15.),
+                    MUTED,
                 );
                 fit(
                     ui,
-                    rect(r.min + vec2(r.width() * 0.45, 0.), r.width() * 0.5, 72.),
-                    &w.meanings[0],
+                    rect(r.min + vec2(182., 0.), r.width() - 202., 72.),
+                    &q.explanation(),
                     font(17.),
-                    GREEN,
+                    INK,
                 );
-            }
-            if again {
-                *quiz = Quiz::new(
-                    quiz.name.clone(),
-                    quiz.questions.iter().map(|q| q.word.clone()).collect(),
-                );
-            }
-            if next {
-                if missed.is_empty() {
-                    self.quiz = None;
-                } else {
-                    *quiz = Quiz::new(quiz.name.clone(), missed);
-                }
             }
             return;
         }
         let q = &mut quiz.questions[quiz.index];
-        let r = row(ui, 179.);
-        panel(ui, r);
-        if q.pick.is_some() && hit(ui, r).on_hover_text("Open word page").clicked() {
-            let word = q.word.clone();
-            self.show_word(word);
-            return;
-        }
-        center(
-            ui,
-            r.center_top() + vec2(0., 31.),
-            "Choose the English meaning",
-            bold(16.),
-            MUTED,
-        );
-        furigana(
-            ui,
-            rect(r.min + vec2(20., 52.), r.width() - 40., 110.),
-            &q.word.term,
-            &q.word.reading,
-            44.,
-            INK,
-            FuriganaLayout::Centered,
-        );
-        ui.add_space(20.);
         let keyboard = self.dialog.is_none() && !ui.ctx().egui_wants_keyboard_input();
         let picked = q.pick.is_some();
+        let listening = q.skill == Skill::Listening;
+        let enabled = !listening || q.playback == Playback::Heard;
+        let mut skip = false;
         let mut clicked = None;
-        for (idx, label) in q.choices.iter().enumerate() {
-            let galley =
-                ui.painter()
-                    .layout(label.clone(), font(17.), INK, ui.available_width() - 112.);
-            let r = row(ui, (galley.size().y + 24.).max(57.));
-            let response = if !picked { Some(hit(ui, r)) } else { None };
-            let good = picked && idx == q.answer;
-            let bad = q.pick == Some(idx) && !good;
-            let border = if good {
-                GREEN
-            } else if bad {
-                RED
-            } else if let Some(response) = &response {
-                hover_color(response, LINE, RED)
-            } else {
-                LINE
-            };
-            ui.painter().rect(
-                r,
-                10,
-                if good {
-                    rgb(229, 244, 235)
-                } else if bad {
-                    PALE
-                } else {
-                    WHITE
-                },
-                Stroke::new(1., border),
-                StrokeKind::Inside,
-            );
-            text(
+        let mut checked = false;
+        let previous = self.library.automatic_check;
+        let sentence = q.exercise.is_some();
+        if sentence {
+            use super::sentence_quiz::Action;
+            match super::sentence_quiz::show(
                 ui,
-                r.left_center() + vec2(20., 0.),
-                &(idx + 1).to_string(),
-                bold(16.),
-                MUTED,
-            );
-            let h = galley.size().y;
-            ui.painter()
-                .galley(r.left_center() + vec2(53., -h / 2.), galley, INK);
-            if good || bad {
-                icon(
+                q,
+                &mut self.sentence_links,
+                self.pronunciation.as_ref(),
+                self.library.tts_layers,
+                keyboard,
+                &mut self.library.automatic_check,
+            ) {
+                Action::None => (),
+                Action::Grade(good) => clicked = Some(usize::from(good)),
+                Action::Checked(good) => {
+                    checked = true;
+                    clicked = Some(usize::from(good));
+                }
+                Action::Skip => skip = true,
+                Action::Open(word) => {
+                    self.show_word(*word);
+                    return;
+                }
+                Action::Play => {
+                    q.playback = Playback::Waiting;
+                    self.pronunciation = Some(audio::play(
+                        self.path.with_file_name("audio-cache"),
+                        audio::Utterance::Sentence(q.exercise.as_ref().unwrap().example.ja.clone()),
+                        self.library.tts_layers,
+                        ui.ctx().clone(),
+                    ));
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            let r = row(ui, 179.);
+            panel(ui, r);
+            let p = r.center_top();
+            if picked {
+                if hit(ui, r).on_hover_text("Open word page").clicked() {
+                    let word = q.word.clone();
+                    self.show_word(word);
+                    return;
+                }
+                center(ui, p + vec2(0., 27.), q.skill.label(), bold(16.), MUTED);
+                furigana(
                     ui,
-                    if good { Icon::Check } else { Icon::Close },
-                    r.right_center() - vec2(26., 0.),
-                    22.,
-                    border,
+                    rect(r.min + vec2(20., 38.), r.width() - 40., 88.),
+                    &q.word.term,
+                    &q.word.reading,
+                    34.,
+                    INK,
+                    FuriganaLayout::Centered,
                 );
+                let explanation = if q.skill.is_kanji() {
+                    q.explanation()
+                } else {
+                    q.word.meanings[0].clone()
+                };
+                let area = rect(r.min + vec2(24., 125.), r.width() - 48., 42.);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(explanation.clone(), font(16.), GREEN)
+                    .size()
+                    .x;
+                fit(
+                    ui,
+                    area.shrink2(vec2(((area.width() - width) * 0.5).max(0.), 0.)),
+                    &explanation,
+                    font(16.),
+                    GREEN,
+                );
+            } else {
+                center(ui, p + vec2(0., 31.), q.prompt(), bold(16.), MUTED);
+                match q.skill {
+                    Skill::Listening => {
+                        let label = match q.playback {
+                            Playback::Waiting
+                                if self
+                                    .pronunciation
+                                    .as_ref()
+                                    .is_some_and(audio::Pending::is_playing) =>
+                            {
+                                "Playing…"
+                            }
+                            Playback::Waiting => "Loading…",
+                            Playback::Heard => "Replay",
+                            Playback::Failed => "Try again",
+                            Playback::Idle => "Play audio",
+                        };
+                        let play = button(
+                            ui,
+                            rect(p + vec2(-93., 62.), 186., 50.),
+                            label,
+                            Some(Icon::Speaker),
+                            Primary,
+                        );
+                        if (play || keyboard && ui.input(|i| i.key_pressed(Key::Space)))
+                            && self.pronunciation.is_none()
+                        {
+                            q.playback = Playback::Waiting;
+                            self.pronunciation = Some(audio::play(
+                                self.path.with_file_name("audio-cache"),
+                                audio::Utterance::Word {
+                                    term: q.word.term.clone(),
+                                    reading: crate::quiz::spoken(&q.word).to_owned(),
+                                },
+                                self.library.tts_layers,
+                                ui.ctx().clone(),
+                            ));
+                            ui.ctx().request_repaint();
+                        }
+                        let hint = if q.playback == Playback::Failed {
+                            "Audio unavailable. Retry or check TTS layers in Settings."
+                        } else {
+                            "Space to play or replay"
+                        };
+                        center(ui, p + vec2(0., 144.), hint, font(14.), MUTED);
+                        skip = button(
+                            ui,
+                            rect(r.right_top() + vec2(-107., 13.), 90., 36.),
+                            "Skip",
+                            Some(Icon::Next),
+                            Plain,
+                        );
+                    }
+                    Skill::Meaning => {
+                        furigana(
+                            ui,
+                            rect(r.min + vec2(20., 52.), r.width() - 40., 110.),
+                            &q.word.term,
+                            &q.word.reading,
+                            44.,
+                            INK,
+                            FuriganaLayout::Centered,
+                        );
+                    }
+                    Skill::Reading => {
+                        furigana(
+                            ui,
+                            rect(r.min + vec2(20., 43.), r.width() - 40., 85.),
+                            &q.word.term,
+                            "",
+                            40.,
+                            INK,
+                            FuriganaLayout::Centered,
+                        );
+                        let w = ui
+                            .painter()
+                            .layout_no_wrap(q.word.meanings[0].clone(), font(16.), MUTED)
+                            .size()
+                            .x
+                            .min(r.width() - 42.);
+                        fit(
+                            ui,
+                            rect(p + vec2(-w / 2., 127.), w, 36.),
+                            &q.word.meanings[0],
+                            font(16.),
+                            MUTED,
+                        );
+                    }
+                    _ => {
+                        let clue = q.clue();
+                        if q.skill == Skill::Recognition {
+                            let w = ui
+                                .painter()
+                                .layout_no_wrap(clue.clone(), bold(27.), INK)
+                                .size()
+                                .x
+                                .min(r.width() - 42.);
+                            fit(
+                                ui,
+                                rect(p + vec2(-w / 2., 48.), w, 106.),
+                                &clue,
+                                bold(27.),
+                                INK,
+                            );
+                        } else {
+                            center(ui, p + vec2(0., 98.), &clue, jp(55.), INK);
+                        }
+                    }
+                }
             }
-            let key = [Key::Num1, Key::Num2, Key::Num3, Key::Num4][idx];
-            if !picked
-                && (response.is_some_and(|r| r.clicked())
-                    || keyboard && ui.input(|i| i.key_pressed(key)))
-            {
-                clicked = Some(idx);
+            ui.add_space(20.);
+            for (idx, label) in q.choices.iter().enumerate() {
+                let galley = ui.painter().layout(
+                    label.clone(),
+                    if q.skill == Skill::Recognition {
+                        jp(25.)
+                    } else {
+                        font(17.)
+                    },
+                    if enabled || picked { INK } else { MUTED },
+                    ui.available_width() - 112.,
+                );
+                let r = row(ui, (galley.size().y + 24.).max(57.));
+                let response = if !picked && enabled {
+                    Some(hit(ui, r))
+                } else {
+                    None
+                };
+                let good = picked && idx == q.answer;
+                let bad = q.pick == Some(idx) && !good;
+                let border = if good {
+                    GREEN
+                } else if bad {
+                    RED
+                } else if let Some(response) = &response {
+                    hover_color(response, LINE, RED)
+                } else {
+                    LINE
+                };
+                ui.painter().rect(
+                    r,
+                    10,
+                    if good {
+                        rgb(229, 244, 235)
+                    } else if bad {
+                        PALE
+                    } else {
+                        WHITE
+                    },
+                    Stroke::new(1., border),
+                    StrokeKind::Inside,
+                );
+                text(
+                    ui,
+                    r.left_center() + vec2(20., 0.),
+                    &(idx + 1).to_string(),
+                    bold(16.),
+                    MUTED,
+                );
+                let h = galley.size().y;
+                ui.painter()
+                    .galley(r.left_center() + vec2(53., -h / 2.), galley, INK);
+                if good || bad {
+                    icon(
+                        ui,
+                        if good { Icon::Check } else { Icon::Close },
+                        r.right_center() - vec2(26., 0.),
+                        22.,
+                        border,
+                    );
+                }
+                let key = [Key::Num1, Key::Num2, Key::Num3, Key::Num4][idx];
+                if !picked
+                    && enabled
+                    && (response.is_some_and(|r| r.clicked())
+                        || keyboard && ui.input(|i| i.key_pressed(key)))
+                {
+                    clicked = Some(idx);
+                }
+                ui.add_space(10.);
             }
-            ui.add_space(10.);
         }
+        let mut save = previous != self.library.automatic_check;
         if let Some(pick) = clicked {
             q.pick = Some(pick);
+            let now = chrono::Local::now();
+            let correction = (checked && pick != q.answer).then(|| {
+                crate::learning::Correction::new(self.library.learning.get(q.skill, &q.id), now)
+            });
+            q.feedback = match self
+                .library
+                .learning
+                .answer(q.skill, &q.id, pick == q.answer, now)
+            {
+                Ok(when) => {
+                    quiz.correction = correction;
+                    format!("Next review {when}")
+                }
+                Err(_) => "Unable to schedule review".into(),
+            };
+            save = true;
+            ui.ctx().request_repaint();
         }
         let bottom = row(ui, 46.);
-        if let Some(choice) = q.pick {
+        if skip {
+            quiz.questions.remove(quiz.index);
+            quiz.skipped += 1;
+            if quiz.questions.is_empty() {
+                self.quiz = None;
+                self.go(Page::Dashboard);
+                self.notify("Skipped without changing your progress");
+                return;
+            }
+        } else if let Some(choice) = q.pick {
             let good = choice == q.answer;
-            text(
+            let amend = quiz.correction.is_some();
+            let prefix = if good {
+                "Correct!"
+            } else if amend {
+                "No match"
+            } else {
+                "Missed"
+            };
+            fit(
                 ui,
-                bottom.left_center(),
-                if good {
-                    "Correct!"
-                } else {
-                    "The correct answer is highlighted in green."
-                },
+                rect(
+                    bottom.min,
+                    bottom.width() - if amend { 380. } else { 185. },
+                    46.,
+                ),
+                &format!("{prefix}    ·    {}", q.feedback),
                 bold(16.),
                 if good { GREEN } else { RED },
             );
+            if amend
+                && button(
+                    ui,
+                    rect(bottom.right_top() - vec2(366., 0.), 184., 44.),
+                    "Count as correct",
+                    Some(Icon::Check),
+                    Outline,
+                )
+                && let Some(correction) = quiz.correction.take()
+            {
+                match correction.accept(&mut self.library.learning, q.skill, &q.id) {
+                    Ok(when) => {
+                        q.pick = Some(q.answer);
+                        q.feedback = format!("Next review {when}");
+                        save = true;
+                        ui.ctx().request_repaint();
+                    }
+                    Err(_) => q.feedback = "Unable to reschedule review".into(),
+                }
+            }
             if button(
                 ui,
                 rect(bottom.right_top() - vec2(170., 0.), 170., 44.),
@@ -707,22 +1016,27 @@ impl App {
                 Primary,
             ) || (keyboard && picked && ui.input(|i| i.key_pressed(Key::Enter)))
             {
+                quiz.correction = None;
                 quiz.index += 1;
-                if quiz.index == n {
-                    self.library.quizzes += 1;
-                    self.library.correct += quiz.score() as u32;
-                    self.library.answered += n as u32;
-                    self.save();
-                }
             }
-        } else {
-            text(
-                ui,
-                bottom.left_center(),
-                "Use keys 1–4 to answer and Enter to continue.",
-                font(14.),
-                MUTED,
-            );
+        } else if !sentence {
+            let hint = if listening && !enabled {
+                "Play the audio first. Skipped questions do not affect progress."
+            } else if q.skill == Skill::KanjiReading {
+                "A dot marks the kana after a kanji. Use keys 1–4 to answer."
+            } else {
+                "Use keys 1–4 to answer and Enter to continue."
+            };
+            text(ui, bottom.left_center(), hint, font(14.), MUTED);
+        }
+        if quiz.index == quiz.questions.len() {
+            self.library.quizzes += 1;
+            self.library.correct += quiz.score() as u32;
+            self.library.answered += quiz.questions.len() as u32;
+            save = true;
+        }
+        if save {
+            self.save();
         }
     }
 }

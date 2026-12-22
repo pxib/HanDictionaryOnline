@@ -4,9 +4,11 @@ mod audio;
 mod conjugation;
 mod data;
 mod dictionary;
+mod learning;
 mod pitch;
 mod quiz;
 mod reference;
+mod sentences;
 mod style;
 mod tatoeba;
 

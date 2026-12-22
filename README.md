@@ -11,14 +11,46 @@ The local dictionary is optional. For offline dictionary searches and supplement
 1. Search for a word such as 桜, さくら or sakura. Press **Ctrl+K** on the Dictionary page to focus the search box. Select a result to see its other meanings.
 2. Select **Add to list** or **Saved** to add the word to an existing list or create a new one. The same word can belong to several lists.
 3. In **My lists**, open a list and use **Add word** for your own entries. The pencil edits a saved word and its main English meaning. The trash icon removes it from this list after confirmation.
-4. Choose **Start quiz**. Answer with keys **1–4** or the mouse and press **Enter** to continue. Each word appears once in random order. Short lists draw extra answer choices from the starter vocabulary. The quiz uses the first meaning, which you can customize with the pencil.
-5. Review the score and retry missed words. Completed quizzes update the totals on the Quiz page. Unfinished sessions are kept only while the app is open.
+4. Open **Dashboard** and choose **Learn 10 new**, or choose a skill in **My lists** and select **Start quiz**. Answer with keys **1–4** or the mouse and press **Enter** to continue. Word quizzes use the first meaning, which you can customize with the pencil.
+5. Review the score and retry missed cards. Each answer updates your schedule immediately. Completed quizzes also update the totals on the Quiz page. **Resume quiz** returns to an unfinished session while Kotoba is open. Starting another quiz replaces that session.
 
 Three editable starter lists contain 45 words. The word of the day rotates through 12 entries with examples based on the UTC date at launch.
 
 Inflected searches such as 取り戻せなかった show the matching dictionary form, grammatical analyses and conjugation chains at the bottom of the result card. The breakdown also appears when opening that result's word page.
 
 To disable transitions and the search spinner, clear **Enable animations** under **Settings → Motion**. Kotoba saves this preference and keeps the search status visible.
+
+## Learning with Dashboard
+
+![Dashboard with sample study activity](assets/dashboard.png)
+
+The daily button starts with up to 20 due cards, oldest first. Once these are clear, it introduces up to 10 new cards. The charts show the next seven days of scheduled reviews and the past seven days of answers, including today. Days follow the computer’s local calendar.
+
+- Select an exercise to practice up to 10 cards across all lists, starting with due cards. **Quiz** and **My lists** let you practice every eligible item in a single list. The selected skill also controls which progress appears under saved words.
+- **Word meanings** shows the word and reading. **Word readings** asks for kana using the spelling and English meaning. **Listening** hides the word until you answer. Select **Play audio** or press **Space** to hear it using the TTS layers in Settings. **Skip** leaves the schedule and score unchanged. Add a reading to handwritten kanji words to enable listening and word reading practice.
+- **Kanji meanings**, **Kanji readings** and **Kanji recognition** use individual characters from your saved words. Recognition asks you to choose the character for an English meaning. A dot in a reading marks the following kana. Select the feedback card to open the source word. Character exercises work without `reference.bin`.
+- Multiple choice always checks your answer immediately. The quiz favors alternatives from your list with similar grammar, sounds or kanji shapes. Kotoba also draws from a small built-in vocabulary for short lists. It filters known alternate readings, overlapping definitions and listening homophones.
+- Each skill has its own [FSRS schedule](https://docs.rs/fsrs/7.0.0/fsrs/). Kotoba uses a 90% retention target. Correct answers count as **Good** and schedule the next review at least one day later. Misses count as **Again** and return after ten minutes. Practice, including early retries, updates the same schedule. A miss appears under **Weak areas** until two correct answers in a row. **Mastered** means two or more consecutive successes and at least 21 days of long-term stability.
+- A word shares progress wherever its spelling and reading match. The Dashboard uses the first saved copy’s definition. A kanji shares progress across all words containing it. Removing the last copy stops its reviews. Adding it again restores its progress.
+
+## Sentence practice
+
+Open **Dashboard → Sentences** to pick a skill. You can also choose a sentence exercise from the quiz selector in a list. The daily queue mixes new sentences with vocabulary and kanji and prioritizes due reviews. Each sentence has an independent schedule for each skill. Missing words and readings also track which word you practiced.
+
+- **Comprehension** asks for the meaning of written Japanese. **Show furigana** offers reading help when the dictionary is installed.
+- **Missing word** hides one occurrence of a saved word. Use the English translation and the surrounding Japanese to fill it in. **Reading in context** asks for the pronunciation of the marked word.
+- **Sentence listening** asks for a translation after playback. **Dictation** asks you to write the Japanese. Both use the existing Edge audio cache or Windows speech. **Jisho only** cannot play sentences. You can skip an unavailable recording without changing its schedule.
+- **Reconstruction** uses shuffled pieces of the source sentence. Click to build a sentence, **Undo** to take back a piece or **Reset** to start over.
+
+By default, choose **Show answer** to compare your response with the original and its translations. Use **1** for **Again** or **2** for **Got it**. The answer panel supports pronunciation and dictionary links.
+
+Enable **Automatic check** on a sentence question or under **Settings → Sentence practice**. Kotoba saves this preference locally. Press **Enter** or select **Check answer** to grade your response and update FSRS. **I don’t know** records a miss. **Skip** leaves progress unchanged.
+
+Automatic checking compares against the saved translations or Japanese source. It handles capitalization and punctuation differences, kana variants and, in dictation, kana in place of kanji with available furigana. It can miss valid paraphrases, alternate readings and different word orders. Use **Count as correct** before advancing to replace a miss without adding a review. Typed responses stay in the current session.
+
+Kotoba selects up to three dictionary examples per saved word, plus matching featured examples. New exercises favor recently practiced or difficult words, shorter sentences and familiar kanji. These estimates use your local learning history. The twelve built-in examples remain available from Dashboard without the optional dictionary.
+
+Use **+** beside a word-page example or a **View more sentences** result to pin it for offline study. Pinned examples retain their translations and credits in `library.json`. Scroll below **Dashboard → Sentences** to practice or unpin one. Unpinning keeps the schedule and any copy still available through saved vocabulary. Practice does not fetch Tatoeba results automatically.
 
 ## Word pages
 
@@ -41,7 +73,7 @@ Examples, usage notes and conjugations depend on the entry. Select **View conjug
 ## Data and network
 
 - Submitted searches go to [Jisho](https://jisho.org) over HTTPS in a background thread. A lookup shows the first page of results with each entry's matching or first written form, reading and English senses. When a deconjugation is verified, recovered entries and exact headword matches appear first, with other results available under a collapsed **Other results** section. Availability depends on this third-party service.
-- Saved lists, quiz totals and up to 30 successful searches are stored locally in `%LOCALAPPDATA%\Kotoba\data\library.json` on Windows. Use **ⓘ → Copy library location** for the exact path. Close the app before restoring a backup. The file is ordinary JSON.
+- Saved lists, quiz totals, FSRS schedules, daily answer counts and up to 30 successful searches are stored locally in `%LOCALAPPDATA%\Kotoba\data\library.json` on Windows. Use **ⓘ → Copy library location** for the exact path. Older libraries retain their lists and totals. Per-skill schedules and daily history begin with your first answer in this version. Close the app before restoring a backup. The file is ordinary JSON.
 - **History** opens cached results without a network request. Clearing history removes these cached results and keeps saved lists. Partial matches in saved, cached and starter vocabulary work offline. With `reference.bin`, offline searches also cover exact Japanese spellings and readings, inflected forms such as 食べました, and romaji converted to hiragana. Without the file, Kotoba verifies deconjugation candidates using Jisho's grammatical labels and generates conjugations from available part-of-speech information. Additional dictionary examples, alternative spellings, lexical romaji spacing and kanji details require the reference file. Broad English searches need Jisho.
 - When loading fails, the app protects the existing file by disabling writes and displays a warning. Back up the file before repairing it.
 

@@ -129,6 +129,10 @@ pub struct List {
 
 #[derive(Serialize, Deserialize)]
 pub struct Library {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sentences: Vec<crate::sentences::Pinned>,
+    #[serde(default)]
+    pub learning: crate::learning::Learning,
     pub lists: Vec<List>,
     pub recent: Vec<(String, Vec<Word>)>,
     pub quizzes: u32,
@@ -136,6 +140,8 @@ pub struct Library {
     pub answered: u32,
     #[serde(default = "enabled_by_default")]
     pub show_romaji: bool,
+    #[serde(default)]
+    pub automatic_check: bool,
     #[serde(default = "enabled_by_default")]
     pub animations: bool,
     #[serde(default)]
@@ -156,11 +162,18 @@ impl Library {
         match fs::read(path) {
             Ok(bytes) => {
                 let mut saved: Self = serde_json::from_slice(&bytes)?;
+                if saved.sentences.iter().any(|p| !p.example.valid()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Missing sentence or translation",
+                    ));
+                }
                 let words = saved
                     .lists
                     .iter()
                     .flat_map(|l| &l.words)
-                    .chain(saved.recent.iter().flat_map(|r| &r.1));
+                    .chain(saved.recent.iter().flat_map(|r| &r.1))
+                    .chain(saved.sentences.iter().map(|p| &p.word));
                 for word in words {
                     if word.term.trim().is_empty()
                         || word.meanings.first().is_none_or(|m| m.trim().is_empty())
@@ -268,6 +281,13 @@ impl Library {
     }
 }
 
+pub(crate) fn bundled_words(text: &str) -> impl Iterator<Item = Word> + '_ {
+    text.lines().map(|line| {
+        let parts: Vec<_> = line.split('\t').collect();
+        Word::new(parts[0], parts[1], parts[2], parts[3])
+    })
+}
+
 impl Default for Library {
     fn default() -> Self {
         let groups = [
@@ -277,27 +297,21 @@ impl Default for Library {
         ];
         let lists = groups
             .into_iter()
-            .map(|(name, text)| {
-                let words = text
-                    .lines()
-                    .map(|line| {
-                        let parts: Vec<_> = line.split('\t').collect();
-                        Word::new(parts[0], parts[1], parts[2], parts[3])
-                    })
-                    .collect();
-                List {
-                    name: name.into(),
-                    words,
-                }
+            .map(|(name, text)| List {
+                name: name.into(),
+                words: bundled_words(text).collect(),
             })
             .collect();
         Self {
             lists,
+            sentences: Vec::new(),
+            learning: Default::default(),
             recent: vec![],
             quizzes: 0,
             correct: 0,
             answered: 0,
             show_romaji: true,
+            automatic_check: false,
             animations: true,
             tts_layers: Default::default(),
         }
@@ -438,10 +452,12 @@ mod tests {
         lib.save(&p).unwrap();
         let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         legacy.as_object_mut().unwrap().remove("show_romaji");
+        legacy.as_object_mut().unwrap().remove("automatic_check");
         legacy.as_object_mut().unwrap().remove("animations");
         legacy.as_object_mut().unwrap().remove("tts_layers");
         fs::write(&p, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(Library::load(&p).unwrap().show_romaji);
+        assert!(!Library::load(&p).unwrap().automatic_check);
         assert!(Library::load(&p).unwrap().animations);
         assert_eq!(
             Library::load(&p).unwrap().tts_layers,
