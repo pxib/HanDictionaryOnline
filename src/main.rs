@@ -5,7 +5,9 @@ mod conjugation;
 mod data;
 mod dictionary;
 mod handwriting;
+mod kanji;
 mod learning;
+mod mora;
 mod pitch;
 mod quiz;
 mod reference;
@@ -14,7 +16,11 @@ mod style;
 mod tatoeba;
 
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
-use std::{num::NonZeroU32, sync::Arc, time::Instant};
+use std::{
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -26,6 +32,7 @@ use winit::{
 struct Desktop {
     proxy: EventLoopProxy<Instant>,
     next: Option<Instant>,
+    frame_ready: Instant,
     view: Option<View>,
 }
 
@@ -35,7 +42,22 @@ struct View {
     renderer: EguiSoftwareRender,
     input: egui_winit::State,
     app: app::App,
+    last_meshes: Vec<egui::ClippedPrimitive>,
+    last_scale: f32,
 }
+
+fn same_meshes(old: &[egui::ClippedPrimitive], new: &[egui::ClippedPrimitive]) -> bool {
+    use egui::epaint::Primitive;
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.clip_rect == b.clip_rect
+                && matches!(
+                    (&a.primitive, &b.primitive),
+                    (Primitive::Mesh(left), Primitive::Mesh(right)) if left == right
+                )
+        })
+}
+
 impl View {
     fn draw(&mut self) {
         let size = self.window.inner_size();
@@ -56,24 +78,54 @@ impl View {
         self.input
             .handle_platform_output(&self.window, output.platform_output);
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
-        self.renderer.render(
-            &mut BufferMutRef::new(
-                bytemuck::cast_slice_mut(&mut pixels),
-                size.width as usize,
-                size.height as usize,
-            ),
-            &meshes,
-            &output.textures_delta,
-            output.pixels_per_point,
-        );
-        output.textures_delta.clear();
-        // Softbuffer's high byte is reserved.
-        for pixel in pixels.iter_mut() {
-            *pixel &= 0x00ff_ffff;
+        // Pointer motion often leaves everything visually unchanged. Reuse
+        // the actual last buffer only, and always process new texture data.
+        let unchanged = pixels.age() == 1
+            && output.textures_delta.is_empty()
+            && self.last_scale == output.pixels_per_point
+            && same_meshes(&self.last_meshes, &meshes);
+        if !unchanged {
+            self.last_scale = output.pixels_per_point;
+            self.renderer.render(
+                &mut BufferMutRef::new(
+                    bytemuck::cast_slice_mut(&mut pixels),
+                    size.width as usize,
+                    size.height as usize,
+                ),
+                &meshes,
+                &output.textures_delta,
+                output.pixels_per_point,
+            );
+            self.last_meshes = meshes;
+            output.textures_delta.clear();
+            // Softbuffer's high byte is reserved.
+            for pixel in pixels.iter_mut() {
+                *pixel &= 0x00ff_ffff;
+            }
         }
         self.window.pre_present_notify();
         let _ = pixels.present();
     }
+}
+
+#[test]
+fn frame_reuse_requires_matching_geometry_texture_and_clip() {
+    use egui::{
+        ClippedPrimitive, Rect, TextureId,
+        epaint::{Mesh, Primitive},
+    };
+    let frame = [ClippedPrimitive {
+        primitive: Primitive::Mesh(Mesh::default()),
+        clip_rect: Rect::EVERYTHING,
+    }];
+    assert!(same_meshes(&frame, &frame));
+    assert!(!same_meshes(&frame, &[]));
+    let mut changed = frame.clone();
+    changed[0].clip_rect = Rect::NOTHING;
+    assert!(!same_meshes(&frame, &changed));
+    changed[0].clip_rect = Rect::EVERYTHING;
+    changed[0].primitive = Primitive::Mesh(Mesh::with_texture(TextureId::Managed(1)));
+    assert!(!same_meshes(&frame, &changed));
 }
 
 impl ApplicationHandler<Instant> for Desktop {
@@ -108,7 +160,11 @@ impl ApplicationHandler<Instant> for Desktop {
         self.view = Some(View {
             window,
             surface,
-            renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+            last_scale: 0.,
+            last_meshes: Vec::new(),
+            // App paints an opaque background. Draw directly into softbuffer
+            // instead of retaining a second canvas and rasterized layers.
+            renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false),
             input,
             app,
         });
@@ -120,8 +176,11 @@ impl ApplicationHandler<Instant> for Desktop {
         let response = view.input.on_window_event(&view.window, &event);
         match event {
             WindowEvent::CloseRequested => events.exit(),
-            WindowEvent::RedrawRequested => view.draw(),
-            _ if response.repaint => view.window.request_redraw(),
+            WindowEvent::RedrawRequested => {
+                self.frame_ready = Instant::now() + Duration::from_nanos(1_000_000_000 / 60);
+                view.draw();
+            }
+            _ if response.repaint => self.next = Some(Instant::now()),
             _ => {}
         }
     }
@@ -130,6 +189,8 @@ impl ApplicationHandler<Instant> for Desktop {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let Some(next) = self.next {
+            // Coalesce egui animations and bursts of input without polling at idle.
+            let next = next.max(self.frame_ready);
             if next > Instant::now() {
                 events.set_control_flow(ControlFlow::WaitUntil(next));
                 return;
@@ -148,6 +209,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     events.run_app(&mut Desktop {
         proxy,
         next: None,
+        frame_ready: Instant::now(),
         view: None,
     })
 }

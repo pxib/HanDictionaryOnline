@@ -1,7 +1,6 @@
 //! Local single-character recognition. The templates are adapted from KanjiVG
 //! (Ulrich Apel, CC BY-SA 3.0, https://kanjivg.tagaini.net/).
 use egui::{Pos2, Rect, Vec2, pos2};
-use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 mod neural;
@@ -10,25 +9,57 @@ pub use stabilizer::Stabilizer;
 
 pub type Ink = Vec<Vec<Pos2>>;
 
-static TEMPLATES: LazyLock<Vec<(char, Glyph)>> = LazyLock::new(|| {
-    let bytes = include_bytes!("../assets/handwriting.json.gz");
-    let paths: BTreeMap<char, Vec<Vec<[f32; 2]>>> =
-        serde_json::from_reader(GzDecoder::new(&bytes[..])).expect("embedded handwriting data");
-    paths
-        .into_iter()
-        .map(|(ch, paths)| {
-            let ink = paths
-                .into_iter()
-                .map(|path| path.into_iter().map(Pos2::from).collect())
-                .collect();
-            (ch, Glyph::new(&ink))
+// Keep only the grid cells for the coarse pass. Re-sample the original
+// byte coordinates for just the 192 candidates that reach trajectory scoring.
+struct Template {
+    ch: char,
+    strokes: u8,
+    paths: &'static [u8],
+    cells: Box<[u16]>,
+}
+
+fn read_paths(bytes: &mut &[u8], strokes: u8) -> Ink {
+    (0..strokes)
+        .map(|_| {
+            let points = usize::from(bytes[0]);
+            let (path, rest) = bytes[1..].split_at(points * 2);
+            *bytes = rest;
+            path.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[x, y]| pos2(f32::from(x), f32::from(y)))
+                .collect()
         })
         .collect()
+}
+
+static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| {
+    let mut bytes = include_bytes!(concat!(env!("OUT_DIR"), "/strokes.bin")).as_slice();
+    let mut templates = Vec::with_capacity(6608);
+    while !bytes.is_empty() {
+        let ch = char::from_u32(u32::from_le_bytes(bytes[..4].try_into().unwrap())).unwrap();
+        let strokes = bytes[4];
+        bytes = &bytes[5..];
+        let start = bytes;
+        let ink = read_paths(&mut bytes, strokes);
+        let paths = &start[..start.len() - bytes.len()];
+        let cells = Glyph::new(&ink)
+            .samples
+            .iter()
+            .map(|p| p.cell() as u16)
+            .collect();
+        templates.push(Template {
+            ch,
+            strokes,
+            paths,
+            cells,
+        });
+    }
+    templates
 });
 
 struct Glyph {
     samples: Vec<Sample>,
-    cells: Vec<usize>,
     strokes: usize,
 }
 
@@ -82,10 +113,8 @@ impl Glyph {
                 true,
             ));
         }
-        let cells = samples.iter().map(Sample::cell).collect();
         Self {
             samples,
-            cells,
             strokes: ink.len(),
         }
     }
@@ -118,7 +147,7 @@ impl Sample {
 const GRID: usize = 20;
 const ANGLES: usize = 8;
 
-fn shape_scores(input: &Glyph) -> Vec<(f32, char, &'static Glyph)> {
+fn shape_scores(input: &Glyph) -> Vec<(f32, char, &'static Template)> {
     let mut field = vec![0.09f32; GRID * GRID * ANGLES];
     for angle in 0..ANGLES {
         let dir = Vec2::angled(std::f32::consts::PI * angle as f32 / ANGLES as f32);
@@ -139,16 +168,20 @@ fn shape_scores(input: &Glyph) -> Vec<(f32, char, &'static Glyph)> {
     }
     TEMPLATES
         .iter()
-        .map(|(ch, glyph)| {
-            let score = glyph.cells.iter().map(|&i| field[i]).sum::<f32>();
+        .map(|glyph| {
+            let score = glyph
+                .cells
+                .iter()
+                .map(|&i| field[usize::from(i)])
+                .sum::<f32>();
             // Extra ink can be a connecting stroke. Missing ink is less likely.
-            let ratio = glyph.samples.len() as f32 / input.samples.len() as f32;
+            let ratio = glyph.cells.len() as f32 / input.samples.len() as f32;
             let size = (ratio - 1.).abs().min(2.) * if ratio > 1. { 0.022 } else { 0.009 };
-            let count = glyph.strokes.abs_diff(input.strokes) as f32
-                / glyph.strokes.max(input.strokes) as f32;
+            let strokes = usize::from(glyph.strokes);
+            let count = strokes.abs_diff(input.strokes) as f32 / strokes.max(input.strokes) as f32;
             (
-                score / glyph.samples.len() as f32 + size + 0.002 * count,
-                *ch,
+                score / glyph.cells.len() as f32 + size + 0.002 * count,
+                glyph.ch,
                 glyph,
             )
         })
@@ -187,7 +220,9 @@ fn geometric(ink: &Ink) -> Vec<(char, f32)> {
     const SHORTLIST: usize = 192;
     matches.select_nth_unstable_by(SHORTLIST, |a, b| a.0.total_cmp(&b.0));
     matches.truncate(SHORTLIST);
-    for (score, _, template) in &mut matches {
+    for (score, _, candidate) in &mut matches {
+        let mut paths = candidate.paths;
+        let template = Glyph::new(&read_paths(&mut paths, candidate.strokes));
         // Balance ink coverage with per-stroke coverage so short marks
         // (the bar in 本, or dakuten on kana) still affect the ranking.
         let mut reverse = 0.;
@@ -206,7 +241,7 @@ fn geometric(ink: &Ink) -> Vec<(char, f32)> {
                 * (0.5 / input.samples.len() as f32 + 0.5 / (stroke.len() * input.strokes) as f32);
         }
         let shape = *score + reverse;
-        let path = trajectory(&input, template);
+        let path = trajectory(&input, &template);
         // Let an excellent shape survive even when stroke order differs.
         *score = (shape * 0.55 + path * 0.75).min(shape * 1.35 + 0.003);
     }

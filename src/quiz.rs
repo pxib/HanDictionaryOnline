@@ -1,10 +1,9 @@
+use crate::kanji::{Kanji, kanji};
 use crate::{
     data::{Library, Word},
     learning::{Card, Learning, Skill},
 };
-use flate2::read::GzDecoder;
 use rand::seq::{IteratorRandom, SliceRandom};
-use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
@@ -12,35 +11,6 @@ use std::{
 use wana_kana::{ConvertJapanese, IsJapaneseChar};
 
 mod distractors;
-
-#[derive(Deserialize)]
-struct Kanji {
-    strokes: u8,
-    radical: Option<u8>,
-    meanings: Vec<String>,
-    on: Vec<String>,
-    kun: Vec<String>,
-}
-
-static KANJI: LazyLock<HashMap<char, Kanji>> = LazyLock::new(|| {
-    let bytes = include_bytes!("../assets/study-kanji.json.gz");
-    serde_json::from_reader(GzDecoder::new(&bytes[..])).expect("embedded kanji data")
-});
-
-impl Kanji {
-    fn readings(&self) -> impl Iterator<Item = &String> {
-        self.on.iter().chain(&self.kun)
-    }
-
-    fn gloss(&self) -> String {
-        self.meanings
-            .iter()
-            .take(3)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
 
 pub struct Target<'a> {
     pub skill: Skill,
@@ -76,7 +46,7 @@ impl<'a> Target<'a> {
                 });
             }
             for ch in word.term.chars() {
-                let Some(k) = KANJI.get(&ch) else { continue };
+                let Some(k) = kanji(ch) else { continue };
                 if !characters.insert(ch) {
                     continue;
                 }
@@ -115,7 +85,7 @@ impl<'a> Target<'a> {
     }
 
     fn kanji(&self) -> &'static Kanji {
-        &KANJI[&self.id.chars().next().unwrap()]
+        kanji(self.id.chars().next().unwrap()).unwrap()
     }
 
     fn answer(&self) -> String {
@@ -190,7 +160,7 @@ impl Question {
 
     pub fn clue(&self) -> String {
         if self.skill == Skill::Recognition {
-            KANJI[&self.id.chars().next().unwrap()].gloss()
+            kanji(self.id.chars().next().unwrap()).unwrap().gloss()
         } else {
             self.id.clone()
         }
@@ -201,7 +171,7 @@ impl Question {
             return format!("{}   ·   {}", ex.example.ja, ex.example.translations[0][0]);
         }
         if self.skill.is_kanji() {
-            let k = &KANJI[&self.id.chars().next().unwrap()];
+            let k = kanji(self.id.chars().next().unwrap()).unwrap();
             let readings = if self.skill == Skill::KanjiReading {
                 self.choices[self.answer].clone()
             } else {
@@ -349,7 +319,9 @@ mod tests {
                 Skill::Listening | Skill::Meaning => assert_eq!(answer, "Dog"),
                 Skill::Reading => assert_eq!(answer, "いぬ"),
                 Skill::Recognition => assert_eq!(answer, "犬"),
-                Skill::KanjiReading => assert!(KANJI[&'犬'].readings().any(|s| s == answer)),
+                Skill::KanjiReading => {
+                    assert!(kanji('犬').unwrap().readings().any(|s| s == answer))
+                }
                 Skill::KanjiMeaning => assert!(answer.contains("dog")),
                 _ => unreachable!(),
             }

@@ -21,6 +21,10 @@ fn action(ui: &mut Ui, label: &str, enabled: bool) -> bool {
 
 impl App {
     pub(super) fn modal(&mut self, ctx: &Context, d: Dialog) {
+        if let Dialog::Charts(charts) = d {
+            self.charts_dialog(ctx, charts);
+            return;
+        }
         if let Dialog::Handwriting(pad) = d {
             self.handwriting_dialog(ctx, pad);
             return;
@@ -44,7 +48,10 @@ impl App {
             Dialog::Manual(_, Some(_)) => "Edit word",
             Dialog::About => "About Kotoba",
             Dialog::History => "Search history",
-            Dialog::Conjugations | Dialog::Sentences | Dialog::Handwriting(_) => unreachable!(),
+            Dialog::Conjugations
+            | Dialog::Sentences
+            | Dialog::Handwriting(_)
+            | Dialog::Charts(_) => unreachable!(),
         };
         let frame = Frame::new().fill(WHITE).inner_margin(26).corner_radius(16);
         let id = Id::unique(heading);
@@ -74,7 +81,10 @@ impl App {
         ui.add_space(15.);
         let max_height = (ctx.content_rect().height() - 255.).clamp(150., 360.);
         match d {
-            Dialog::Conjugations | Dialog::Sentences | Dialog::Handwriting(_) => unreachable!(),
+            Dialog::Conjugations
+            | Dialog::Sentences
+            | Dialog::Handwriting(_)
+            | Dialog::Charts(_) => unreachable!(),
             Dialog::About => {
                 ScrollArea::vertical()
                     .max_height(ctx.content_rect().height() - 200.)

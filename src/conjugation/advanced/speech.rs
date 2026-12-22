@@ -11,13 +11,13 @@ pub(super) fn build(examples: &'static [Example], rules: &mut Vec<Rule>) {
         let mut attach = |class, dictionary, base: &str, show_in_chart| {
             let short_rule = add_rule(rules, example, class, dictionary, false, base, short);
             short_rule.show_in_chart = show_in_chart;
-            short_rule.expansion = Some((grammar, format!("{base}{long}")));
+            short_rule.expand_to(grammar, format!("{base}{long}"));
 
             add_rule(rules, example, class, dictionary, false, base, long).show_in_chart = false;
             if number == 405 {
                 let question = add_rule(rules, example, class, dictionary, false, base, "んですか");
                 question.show_in_chart = false;
-                question.expansion = Some((grammar, format!("{base}のですか")));
+                question.expand_to(grammar, format!("{base}のですか"));
                 add_rule(rules, example, class, dictionary, false, base, "のですか")
                     .show_in_chart = false;
             } else if number == 407 {
@@ -31,7 +31,7 @@ pub(super) fn build(examples: &'static [Example], rules: &mut Vec<Rule>) {
                     "かも知んない",
                 );
                 kanji.show_in_chart = false;
-                kanji.expansion = Some((grammar, format!("{base}かも知れない")));
+                kanji.expand_to(grammar, format!("{base}かも知れない"));
             }
         };
 
@@ -73,7 +73,7 @@ pub(super) fn build(examples: &'static [Example], rules: &mut Vec<Rule>) {
             "",
             short,
         );
-        row.expansion = Some(("kamoshirenai", dictionary.to_owned()));
+        row.expand_to("kamoshirenai", dictionary.to_owned());
     }
 
     // The shift from ら to ん varies by word. List attested forms explicitly.
@@ -95,6 +95,6 @@ pub(super) fn build(examples: &'static [Example], rules: &mut Vec<Rule>) {
             "",
             short,
         );
-        row.expansion = Some(("", long.to_owned()));
+        row.expand_to("", long.to_owned());
     }
 }

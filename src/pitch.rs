@@ -1,6 +1,6 @@
+use crate::mora::joins_mora;
+pub use crate::mora::mora_count;
 use egui::{Color32, Galley, Painter, Pos2, Rect, Stroke, epaint::text::Glyph};
-use flate2::read::GzDecoder;
-use std::{collections::HashMap, io::Read, sync::LazyLock};
 use wana_kana::{ConvertJapanese, IsJapaneseChar};
 
 pub const SPACE: f32 = 3.;
@@ -62,97 +62,49 @@ pub fn space_ruby(
     painter.layout_job(job)
 }
 
-struct Dictionary {
-    words: HashMap<(String, String), usize>,
-    pairs: std::collections::HashSet<(char, char)>,
-    readings: HashMap<String, Option<usize>>,
-}
+// Search the sorted build-time index directly in the executable. No heap
+// copy of the dictionary or separate two-character index is needed.
+const OFFSETS: &[[u8; 4]] = include_bytes!(concat!(env!("OUT_DIR"), "/pitch.offsets"))
+    .as_chunks::<4>()
+    .0;
+const RECORDS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pitch.records"));
 
-static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(|| {
-    let mut text = String::new();
-    GzDecoder::new(&include_bytes!("../assets/pitch-accents.tsv.gz")[..])
-        .read_to_string(&mut text)
-        .expect("embedded pitch accent data");
-    let mut words = HashMap::new();
-    let mut readings = HashMap::new();
-    for line in text.lines() {
-        let mut fields = line.split('\t');
-        let (Some(term), Some(reading), Some(accents)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Some(accent) = accents
-            .split(',')
-            .next()
-            .and_then(|n| n.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        let reading = if reading.is_empty() { term } else { reading }.to_hiragana();
-        if !reading.chars().all(|c| c.is_kana()) || accent > mora_count(&reading) {
-            continue;
-        }
-        words
-            .entry((term.to_owned(), reading.clone()))
-            .or_insert(accent);
-        readings
-            .entry(reading)
-            .and_modify(|previous| {
-                if *previous != Some(accent) {
-                    *previous = None;
-                }
+fn lookup(term: &str, reading: Option<&str>) -> Option<usize> {
+    let mut range = 0..OFFSETS.len() - 1;
+    while !range.is_empty() {
+        let mid = range.start + range.len() / 2;
+        let start = u32::from_le_bytes(OFFSETS[mid]) as usize;
+        let end = u32::from_le_bytes(OFFSETS[mid + 1]) as usize;
+        let row = &RECORDS[start..end];
+        let mut key = row[1..].splitn(2, |&b| b == 0);
+        let order = key.next().unwrap().cmp(term.as_bytes()).then_with(|| {
+            reading.map_or(std::cmp::Ordering::Equal, |s| {
+                key.next().unwrap().cmp(s.as_bytes())
             })
-            .or_insert(Some(accent));
+        });
+        match order {
+            std::cmp::Ordering::Less => range.start = mid + 1,
+            std::cmp::Ordering::Greater => range.end = mid,
+            std::cmp::Ordering::Equal => return Some(usize::from(row[0])),
+        }
     }
-    let pairs = words
-        .keys()
-        .filter_map(|(term, _)| {
-            let mut chars = term.chars();
-            let pair = (chars.next()?, chars.next()?);
-            chars.next().is_none().then_some(pair)
-        })
-        .collect();
-    Dictionary {
-        words,
-        readings,
-        pairs,
-    }
-});
+    None
+}
 
 pub fn known_pair(first: char, second: char) -> bool {
-    DICTIONARY.pairs.contains(&(first, second))
-}
-
-fn joins_mora(c: char) -> bool {
-    matches!(
-        c,
-        'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゎ'
-    )
-}
-
-pub fn mora_count(reading: &str) -> usize {
-    reading
-        .chars()
-        .enumerate()
-        .filter(|(i, c)| *i == 0 || !joins_mora(*c))
-        .count()
+    lookup(&format!("{first}{second}"), None).is_some()
 }
 
 pub fn accent(term: &str, reading: &str) -> Option<usize> {
     let reading = if reading.is_empty() { term } else { reading }.to_hiragana();
-    if reading.is_empty() || !reading.chars().all(|c| c.is_kana()) {
+    if term.is_empty() || reading.is_empty() || !reading.chars().all(|c| c.is_kana()) {
         return None;
     }
-    DICTIONARY
-        .words
-        .get(&(term.to_owned(), reading.clone()))
-        .copied()
-        .or_else(|| {
-            (term.to_hiragana() == reading)
-                .then(|| DICTIONARY.readings.get(&reading).copied().flatten())
-                .flatten()
-        })
+    lookup(term, Some(&reading)).or_else(|| {
+        (term.to_hiragana() == reading)
+            .then(|| lookup("", Some(&reading)))
+            .flatten()
+    })
 }
 
 pub fn levels(reading: &str, accent: usize) -> Vec<bool> {
@@ -354,7 +306,9 @@ impl Contour {
                 let touching_ruby = if run.ruby {
                     None
                 } else {
-                    previous.filter(|r| r.ruby).or_else(|| next.filter(|r| r.ruby))
+                    previous
+                        .filter(|r| r.ruby)
+                        .or_else(|| next.filter(|r| r.ruby))
                 };
                 let upper_y = touching_ruby.map_or(run.upper_y, |r| r.lower_y);
                 for (i, &(left, right, high)) in run.spans.iter().enumerate() {
@@ -486,6 +440,17 @@ impl Contour {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_distinguishes_exact_matches_and_kana_fallbacks() {
+        assert_eq!(accent("橋", "はし"), Some(2));
+        assert_eq!(accent("箸", "はし"), Some(1));
+        assert_eq!(accent("ハシ", ""), None);
+        assert_eq!(accent("タベル", ""), Some(2));
+        assert!(known_pair('日', '本'));
+        assert!(!known_pair('食', 'べ'));
+    }
+
     #[test]
     fn dictionary_and_mora_levels() {
         assert_eq!(accent("食べる", "たべる"), Some(2));

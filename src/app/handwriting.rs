@@ -1,9 +1,7 @@
+use super::input::Action;
 use super::*;
 use crate::handwriting::{Example, Ink, Profile, Recognition, Stabilizer, recognize};
-use egui::{
-    Event, PointerButton, Sense, TextBuffer,
-    text::{CCursor, CCursorRange},
-};
+use egui::{Event, PointerButton, Sense};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 pub(super) struct Pad {
@@ -18,13 +16,6 @@ pub(super) struct Pad {
     // Kept parallel to the draft's Unicode characters until the user accepts.
     choices: Vec<Option<Example>>,
     failed: bool,
-}
-
-enum Action {
-    Stay,
-    Cancel,
-    Insert,
-    Search,
 }
 
 impl App {
@@ -50,27 +41,10 @@ impl App {
                     profile.learn(pad.choices.into_iter().flatten());
                     self.save();
                 }
-                self.query = pad.draft;
-                let id = Id::unique("query");
-                let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
-                state
-                    .cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(
-                        self.query.chars().count(),
-                    ))));
-                state.store(ctx, id);
-                if matches!(modal.inner, Action::Search) {
-                    self.search(ctx);
-                } else {
-                    ctx.memory_mut(|m| m.request_focus(id));
-                }
+                self.accept_draft(ctx, pad.draft, modal.inner);
             }
         }
     }
-}
-
-fn draft_id() -> Id {
-    Id::unique("handwriting draft")
 }
 
 #[test]
@@ -154,7 +128,7 @@ impl Pad {
     }
 
     pub(super) fn new(ctx: &Context, draft: String) -> Self {
-        TextEdit::store_state(ctx, draft_id(), Default::default());
+        input::reset(ctx);
         let (jobs, rx) = mpsc::channel::<(Ink, Sender<Recognition>)>();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -300,7 +274,12 @@ impl Pad {
             if full { RED } else { MUTED },
         );
         ui.add_space(18.);
-        self.footer(ui)
+        let before = self.draft.clone();
+        let action = input::footer(ui, &mut self.draft);
+        if before != self.draft {
+            self.reconcile(&before);
+        }
+        action
     }
 
     fn canvas(&mut self, ui: &mut Ui, r: Rect, mode: Stabilizer) {
@@ -403,7 +382,7 @@ impl Pad {
             .recognition
             .as_ref()
             .map(|recognition| {
-                let range = self.selection(ui.ctx());
+                let range = input::selection(ui.ctx(), self.choices.len());
                 let left = range
                     .start
                     .0
@@ -455,32 +434,12 @@ impl Pad {
         }
     }
 
-    fn selection(&self, ctx: &Context) -> std::ops::Range<egui::text::CharIndex> {
-        TextEdit::load_state(ctx, draft_id())
-            .unwrap_or_default()
-            .cursor
-            .char_range()
-            .unwrap_or_else(|| CCursorRange::one(CCursor::new(self.choices.len())))
-            .as_sorted_char_range()
-    }
-
     fn insert(&mut self, ctx: &Context, ch: char) {
-        let id = draft_id();
-        let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
-        let range = self.selection(ctx);
-        if self.choices.len() >= 100 && range.is_empty() {
-            return;
+        if let Some(range) = input::insert(ctx, &mut self.draft, ch.encode_utf8(&mut [0; 4])) {
+            let example = self.recognition.as_ref().map(|r| r.example(ch));
+            self.choices.splice(range, [example]);
+            self.truncate(0);
         }
-        let example = self.recognition.as_ref().map(|r| r.example(ch));
-        self.choices.splice(range.start.0..range.end.0, [example]);
-        self.draft.delete_char_range(range.clone());
-        self.draft.insert_text(&ch.to_string(), range.start);
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(range.start.0 + 1))));
-        state.store(ctx, id);
-        self.truncate(0);
-        ctx.request_repaint();
     }
 
     // Typing, backspacing, pasting or undoing can invalidate a selection.
@@ -503,58 +462,5 @@ impl Pad {
             prefix..self.choices.len() - suffix,
             std::iter::repeat_n(None, len - prefix - suffix),
         );
-    }
-
-    fn footer(&mut self, ui: &mut Ui) -> Action {
-        let footer = row(ui, 46.);
-        let field = rect(footer.min, footer.width() - 234., 46.);
-        ui.painter()
-            .rect(field, 8, WHITE, Stroke::new(1., LINE), StrokeKind::Inside);
-        let editor = rect(field.min + vec2(10., 2.), field.width() - 50., 42.);
-        let before = self.draft.clone();
-        ui.place(
-            editor,
-            TextEdit::singleline(&mut self.draft)
-                .id(draft_id())
-                .char_limit(100)
-                .frame(Frame::NONE)
-                .align(egui::Align2::LEFT_CENTER)
-                .font(font(18.))
-                .hint_text("Search text"),
-        );
-        if !self.draft.is_empty()
-            && button(
-                ui,
-                rect(field.right_top() + vec2(-38., 5.), 35., 36.),
-                "",
-                Some(Icon::Close),
-                Plain,
-            )
-        {
-            self.draft.clear();
-            TextEdit::store_state(ui.ctx(), draft_id(), Default::default());
-        }
-        if before != self.draft {
-            self.reconcile(&before);
-        }
-        if button(
-            ui,
-            rect(field.right_top() + vec2(12., 0.), 104., 46.),
-            "Use text",
-            None,
-            Outline,
-        ) {
-            return Action::Insert;
-        }
-        let submit = rect(footer.right_top() - vec2(108., 0.), 108., 46.);
-        if self.draft.trim().is_empty() {
-            ui.painter().rect_filled(submit, 8, LINE);
-            center(ui, submit.center(), "Search", bold(16.), MUTED);
-        } else if button(ui, submit, "Search", None, Primary)
-            || ui.input(|i| i.key_pressed(Key::Enter))
-        {
-            return Action::Search;
-        }
-        Action::Stay
     }
 }

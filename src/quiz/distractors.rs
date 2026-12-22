@@ -139,7 +139,7 @@ impl<'a> Pool<'a> {
                     crate::reference::readings_for(&t.word.term).map(|s| clean_reading(&s)),
                 );
                 if t.word.term.chars().count() == 1
-                    && let Some(k) = KANJI.get(&t.word.term.chars().next().unwrap())
+                    && let Some(k) = kanji(t.word.term.chars().next().unwrap())
                 {
                     excluded.extend(k.readings().map(|s| clean_reading(s)));
                 }
@@ -337,7 +337,8 @@ mod tests {
     fn sound_and_visual_neighbours_rank_higher() {
         assert!(sound_score("きょう", "きょうと") > sound_score("きょう", "あめ"));
         assert!(
-            visual_score(&KANJI[&'晴'], &KANJI[&'時']) > visual_score(&KANJI[&'晴'], &KANJI[&'川'])
+            visual_score(kanji('晴').unwrap(), kanji('時').unwrap())
+                > visual_score(kanji('晴').unwrap(), kanji('川').unwrap())
         );
     }
 }

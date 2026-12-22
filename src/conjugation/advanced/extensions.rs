@@ -45,7 +45,7 @@ impl Builder<'_> {
     }
 
     fn contraction(&mut self, base: &str, short: &str, expanded: String, grammar: &'static str) {
-        self.suffix(base, short).expansion = Some((grammar, expanded));
+        self.suffix(base, short).expand_to(grammar, expanded);
     }
 }
 
@@ -140,8 +140,8 @@ pub(super) fn build(
                     row.contraction(base, short, format!("{base}{long}"), "nakereba-naranai");
                 } else {
                     for base in ["ある", "有る", "在る"] {
-                        row.exact(base, short).expansion =
-                            Some(("nakereba-naranai", long.to_owned()));
+                        row.exact(base, short)
+                            .expand_to("nakereba-naranai", long.to_owned());
                     }
                 }
             }
@@ -175,12 +175,10 @@ pub(super) fn build(
                 if suru {
                     let rule = row.suffix("", open_ending);
                     rule.prefix = "ご";
-                    rule.alternate_prefix = Some("御");
                     rule.minimum_root_chars = 2;
                 } else if class != Class::Kuru {
                     let rule = row.suffix(stem, open_ending);
                     rule.prefix = "お";
-                    rule.alternate_prefix = Some("御");
                     rule.minimum_root_chars = 2usize.saturating_sub(stem.chars().count());
                 }
             }
@@ -203,7 +201,8 @@ pub(super) fn build(
             }
             335 => {
                 if let Some(base) = negative {
-                    row.suffix(base, "ないか").repeated = Some(format!("{dictionary}か"));
+                    row.suffix(base, "ないか").repeated =
+                        Some(format!("{dictionary}か").into_boxed_str());
                 } else {
                     for (base, form) in [
                         ("ある", "あるかないか"),

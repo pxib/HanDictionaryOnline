@@ -126,6 +126,104 @@ fn stabilizer_updates_existing_ink_and_persists_without_learning() {
 }
 
 #[test]
+fn charts_compose_offline_and_cancel_without_replacing_the_query() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    app.library.animations = false;
+    app.query = "東".into();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Kana chart");
+    click_text(&ctx, &mut app, "きょ");
+    click_text(&ctx, &mut app, "う");
+    click_text(&ctx, &mut app, "Katakana");
+    click_text(&ctx, &mut app, "ガ");
+    click_text(&ctx, &mut app, "ッ");
+    click_text(&ctx, &mut app, "Rare kana");
+    click_text(&ctx, &mut app, "ヷ");
+    click_text(&ctx, &mut app, "ㇰ");
+    click_text(&ctx, &mut app, "Hiragana");
+    let out = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&out, "U+1B11F").is_none());
+    let has_small_kana = ctx.fonts_mut(|fonts| {
+        ["𛄲", "𛅐", "𛅑", "𛅒"]
+            .iter()
+            .any(|glyph| fonts.has_glyphs(&jp(25.), glyph))
+    });
+    assert_eq!(visible_text(&out, "Additional small kana").is_some(), has_small_kana);
+    click_text(&ctx, &mut app, "ゐ");
+    assert_eq!(app.query, "東");
+    click_text(&ctx, &mut app, "Use text");
+    assert_eq!(app.query, "東きょうガッヷㇰゐ");
+    assert!(app.dialog.is_none());
+    assert!(app.pending.is_none());
+
+    app.library.show_romaji = false;
+    app.searched = "東".into();
+    click_text(&ctx, &mut app, "Kana chart");
+    let mut out = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&out, "kyo").is_none());
+    out.textures_delta.clear();
+    click_text(&ctx, &mut app, "ん");
+    frame(
+        &ctx,
+        &mut app,
+        1180,
+        780,
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }],
+    );
+    assert!(app.dialog.is_none());
+    assert_eq!(app.query, "東きょうガッヷㇰゐ");
+    assert_eq!(app.searched, "東");
+}
+
+#[test]
+fn radical_browser_filters_and_inserts_without_a_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    app.library.animations = false;
+    app.query = "大".into();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Radicals");
+    click_text(&ctx, &mut app, "人亻");
+    label_position(&ctx, &mut app, "9 · person");
+    let filter = ctx
+        .read_response(Id::unique("radical filter"))
+        .unwrap()
+        .rect
+        .center();
+    click(&ctx, &mut app, filter.x, filter.y);
+    frame(&ctx, &mut app, 1180, 780, vec![Event::Text("Water".into())]);
+    label_position(&ctx, &mut app, "85 · water");
+    frame(
+        &ctx,
+        &mut app,
+        1180,
+        780,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }],
+    );
+    assert!(app.pending.is_none());
+    click_text(&ctx, &mut app, "水");
+    click_text(&ctx, &mut app, "Use text");
+    assert_eq!(app.query, "大水");
+    assert!(app.searched.is_empty());
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn handwriting_composes_query_without_submitting() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -345,10 +443,14 @@ fn render() {
     app.feature = 0;
     app.library.animations = false;
     set_animations(&ctx, false);
-    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false);
     for (name, width, height) in [
         ("home", 1180, 780),
         ("small", 760, 600),
+        ("kana", 1180, 780),
+        ("kana_small", 760, 540),
+        ("radicals", 1180, 780),
+        ("radicals_small", 760, 540),
         ("handwriting", 760, 540),
         ("lists", 1180, 780),
         ("dashboard", 1180, 780),
@@ -377,6 +479,18 @@ fn render() {
         ("settings_small", 760, 540),
     ] {
         match name {
+            "kana" | "kana_small" | "radicals" | "radicals_small" => {
+                let tab = if name.starts_with("kana") {
+                    charts::Tab::Kana
+                } else {
+                    charts::Tab::Radicals
+                };
+                app.open(Dialog::Charts(charts::Charts::new(
+                    &ctx,
+                    tab,
+                    String::new(),
+                )));
+            }
             "settings" | "settings_small" => {
                 app.dialog = None;
                 app.go(Page::Settings);

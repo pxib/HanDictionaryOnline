@@ -1,13 +1,13 @@
 //! CPU inference for the fixed network exported by tools/train_handwriting.py.
 use super::Ink;
 use egui::{Rect, Vec2};
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 pub(super) type Signature = [u64; 4];
 
 struct Layer {
-    bias: Vec<f32>,
-    weights: Vec<f32>,
+    bias: Cow<'static, [f32]>,
+    weights: Cow<'static, [f32]>,
 }
 
 struct Model {
@@ -16,16 +16,31 @@ struct Model {
 }
 
 static MODEL: LazyLock<Model> = LazyLock::new(|| {
-    let data = include_bytes!("../../assets/ink-model.bin");
+    // KINK1 is five bytes. Place three padding bytes before the file so
+    // the following little-endian weights can be borrowed directly.
+    #[repr(C, align(4))]
+    struct Aligned<const N: usize>([u8; 3], [u8; N]);
+    const DATA: &[u8] = include_bytes!("../../assets/ink-model.bin");
+    static MODEL_BYTES: Aligned<{ DATA.len() }> =
+        Aligned([0; 3], *include_bytes!("../../assets/ink-model.bin"));
+    let data = &MODEL_BYTES.1;
     assert_eq!(&data[..5], b"KINK1");
-    let mut words = data[5..].as_chunks::<4>().0.iter().copied();
-    let count = u32::from_le_bytes(words.next().unwrap()) as usize;
-    let labels = words
-        .by_ref()
-        .take(count)
-        .map(|w| char::from_u32(u32::from_le_bytes(w)).unwrap())
+    let words = data[5..].as_chunks::<4>().0;
+    let count = u32::from_le_bytes(words[0]) as usize;
+    let (labels, mut bytes) = words[1..].split_at(count);
+    let labels = labels
+        .iter()
+        .map(|&w| char::from_u32(u32::from_le_bytes(w)).unwrap())
         .collect();
-    let mut floats = |n| words.by_ref().take(n).map(f32::from_le_bytes).collect();
+    let mut floats = |n| {
+        let (slice, rest) = bytes.split_at(n);
+        bytes = rest;
+        if cfg!(target_endian = "little") {
+            Cow::Borrowed(bytemuck::cast_slice(slice))
+        } else {
+            Cow::Owned(slice.iter().copied().map(f32::from_le_bytes).collect())
+        }
+    };
     let layers = [
         (9, 16),
         (9 * 16, 32),
@@ -38,7 +53,7 @@ static MODEL: LazyLock<Model> = LazyLock::new(|| {
         weights: floats(inputs * outputs),
     });
     assert_eq!(layers[4].weights.len(), 256 * count);
-    assert!(words.next().is_none());
+    assert!(bytes.is_empty());
     Model { labels, layers }
 });
 
@@ -120,7 +135,7 @@ impl Layer {
     }
 
     fn dense(&self, input: &[f32]) -> Vec<f32> {
-        let mut out = self.bias.clone();
+        let mut out = self.bias.to_vec();
         for (&value, weights) in input.iter().zip(self.weights.chunks_exact(out.len())) {
             accumulate(&mut out, weights, value);
         }

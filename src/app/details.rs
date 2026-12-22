@@ -335,7 +335,8 @@ impl App {
         let cut = summary.right() - image_width;
         let left = Rect::from_min_max(summary.min, pos2(cut + 1., summary.bottom()));
         let right = rect(pos2(cut, summary.top()), image_width, summary.height());
-        egui::Image::new(&self.art)
+        let art = self.artwork(ui.ctx());
+        egui::Image::new(art)
             .uv(Rect::from_min_max(pos2(0.16, 0.), pos2(0., 1.)))
             .corner_radius(egui::CornerRadius {
                 nw: 14,
@@ -344,7 +345,7 @@ impl App {
                 se: 0,
             })
             .paint_at(ui, left);
-        egui::Image::new(&self.art)
+        egui::Image::new(art)
             .corner_radius(egui::CornerRadius {
                 nw: 0,
                 sw: 0,

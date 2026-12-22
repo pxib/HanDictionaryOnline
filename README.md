@@ -20,6 +20,16 @@ Inflected searches such as 取り戻せなかった show the matching dictionary
 
 To disable transitions and the search spinner, clear **Enable animations** under **Settings → Motion**. Kotoba saves this preference and keeps the search status visible.
 
+## Kana chart and radicals
+
+Open **Kana chart** or **Radicals** below the Dictionary search box. Both work offline without `reference.bin`.
+
+- Switch between **Hiragana** and **Katakana** and select a sound to insert it. Combinations such as きょ insert both kana together. **Settings → Show romaji** controls the Latin readings.
+- Choose **Rare kana** to insert historical kana (ゐ, ゑ, ヰ, ヱ), archaic letters, voiced wa-row katakana, small-kana extensions, Ainu phonetic katakana, and iteration and sound marks. Hover over a tile for its usage and Unicode code point. The chart shows only characters supported by your available fonts. Installing [BabelStone Han](https://www.babelstone.co.uk/Fonts/Han.html) (`BabelStoneHan.ttf`) on Windows makes additional historical kana available after restarting Kotoba.
+- Browse the 214 classical radicals by stroke count, or filter by form, English meaning or number. For example, enter 氵, water or 85 to find 水. Select a radical to see kanji ordered by total stroke count. Hover over a kanji for meanings and readings, then select it to add it to your draft. Each kanji is indexed under its single KANJIDIC2 classical radical.
+
+Switch tabs to mix kanji and kana. Choose **Use text** to return the draft to the search box, **Search** to submit it, or **Esc** to discard your edits.
+
 ## Handwriting
 
 ![Drawing 本 with joined strokes to complete 日本](assets/handwriting.png)

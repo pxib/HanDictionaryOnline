@@ -12,7 +12,37 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-pub fn setup(ctx: &Context) -> (TextureHandle, [u32; 2]) {
+fn system_font(path: &str) -> std::io::Result<FontData> {
+    #[cfg(windows)]
+    {
+        use std::{fs::File, os::windows::fs::OpenOptionsExt, sync::Arc};
+
+        struct MappedFont {
+            bytes: memmap2::Mmap,
+            _file: File,
+        }
+        impl AsRef<[u8]> for MappedFont {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+
+        // Keep the read-only handle open to deny writes for the mapping's lifetime.
+        const FILE_SHARE_READ: u32 = 1;
+        if let Ok(file) = File::options().read(true).share_mode(FILE_SHARE_READ).open(path)
+            // SAFETY: the system font is open without write or delete sharing.
+            && let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) }
+        {
+            return Ok(FontData::from_blob(
+                Arc::new(MappedFont { bytes, _file: file }),
+                0,
+            ));
+        }
+    }
+    std::fs::read(path).map(FontData::from_owned)
+}
+
+pub fn setup(ctx: &Context) {
     ctx.set_theme(Theme::Light);
     ctx.style_mut_of(Theme::Light, |s| {
         s.visuals.override_text_color = Some(INK);
@@ -30,7 +60,7 @@ pub fn setup(ctx: &Context) -> (TextureHandle, [u32; 2]) {
         ("title", "georgiab.ttf"),
     ];
     for (name, file) in paths {
-        let bytes = std::fs::read(format!("{root}/Fonts/{file}")).or_else(|err| {
+        let face = system_font(&format!("{root}/Fonts/{file}")).or_else(|err| {
             if name != "jp" {
                 return Err(err);
             }
@@ -40,11 +70,10 @@ pub fn setup(ctx: &Context) -> (TextureHandle, [u32; 2]) {
                 "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
             ]
             .iter()
-            .find_map(|p| std::fs::read(p).ok())
+            .find_map(|p| system_font(p).ok())
             .ok_or(err)
         });
-        if let Ok(bytes) = bytes {
-            let mut face = FontData::from_owned(bytes);
+        if let Ok(mut face) = face {
             // Yu Mincho and Meiryo have extra space below the baseline.
             face.tweak.y_offset_factor = match name {
                 "mincho" => 0.23,
@@ -60,6 +89,19 @@ pub fn setup(ctx: &Context) -> (TextureHandle, [u32; 2]) {
             }
         }
     }
+    // Use an optional historical-kana font after the ordinary Japanese fonts.
+    let rare_font = "BabelStoneHan.ttf";
+    let mut rare_paths = vec![format!("{root}/Fonts/{rare_font}")];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        rare_paths.push(format!("{local}/Microsoft/Windows/Fonts/{rare_font}"));
+    }
+    for path in rare_paths {
+        if let Ok(face) = system_font(&path) {
+            defs.font_data.insert("historical kana".into(), face.into());
+            fallback.push("historical kana".into());
+            break;
+        }
+    }
     defs.families
         .insert(FontFamily::Proportional, fallback.clone());
     for name in ["title", "bold", "mincho"] {
@@ -70,35 +112,22 @@ pub fn setup(ctx: &Context) -> (TextureHandle, [u32; 2]) {
         defs.families.insert(FontFamily::Name(name.into()), faces);
     }
     ctx.set_fonts(defs);
-    let art = image::load_from_memory(include_bytes!("../assets/fuji.png")).unwrap();
-    let original_size = [art.width(), art.height()];
-    let limit = ctx.input(|input| input.max_texture_side) as u32;
-    let (width, height) = fit_texture_size(original_size[0], original_size[1], limit);
-    let mut art = if [width, height] != original_size {
-        art.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+}
+
+pub fn banner_texture(ctx: &Context) -> TextureHandle {
+    let bytes: &[u8] = if ctx.pixels_per_point() > 1.0 {
+        include_bytes!(concat!(env!("OUT_DIR"), "/fuji-2.png"))
     } else {
-        art
-    }
-    .into_rgba8();
-    // Process once before upload; App retains this texture for every banner frame.
+        include_bytes!(concat!(env!("OUT_DIR"), "/fuji-1.png"))
+    };
+    let mut art = image::load_from_memory(bytes).unwrap().into_rgba8();
     fade_artwork_left_edge(&mut art);
     let size = [art.width() as usize, art.height() as usize];
-    let texture = ctx.load_texture(
+    ctx.load_texture(
         "fuji",
         ColorImage::from_rgba_unmultiplied(size, art.as_raw()),
         TextureOptions::LINEAR,
-    );
-    (texture, original_size)
-}
-
-fn fit_texture_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
-    if width <= limit && height <= limit {
-        return (width, height);
-    }
-
-    let scale = (limit as f64 / width as f64).min(limit as f64 / height as f64);
-    let fit = |dimension: u32| ((dimension as f64 * scale).round() as u32).clamp(1, limit);
-    (fit(width), fit(height))
+    )
 }
 
 fn fade_artwork_left_edge(art: &mut image::RgbaImage) {
@@ -600,7 +629,7 @@ pub fn set_show_romaji(ctx: &Context, show: bool) {
 fn headword_pitch_clearance_scales_with_furigana() {
     let ctx = Context::default();
     let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = setup(ui.ctx());
+        setup(ui.ctx());
     });
     initial.textures_delta.clear();
     set_show_romaji(&ctx, false);
@@ -678,7 +707,7 @@ fn headword_pitch_clearance_scales_with_furigana() {
 fn kana_pitch_contour_follows_visible_glyphs() {
     let ctx = Context::default();
     let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = setup(ui.ctx());
+        setup(ui.ctx());
     });
     initial.textures_delta.clear();
     let size = 44.;
@@ -726,7 +755,7 @@ fn kana_pitch_contour_follows_visible_glyphs() {
 fn final_ruby_pitch_drop_reaches_lower_line() {
     let ctx = Context::default();
     let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = setup(ui.ctx());
+        setup(ui.ctx());
     });
     initial.textures_delta.clear();
     for size in [24., 47.] {
@@ -763,7 +792,7 @@ fn final_ruby_pitch_drop_reaches_lower_line() {
 fn mixed_pitch_contour_aligns_high_kana_with_low_ruby() {
     let ctx = Context::default();
     let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = setup(ui.ctx());
+        setup(ui.ctx());
     });
     initial.textures_delta.clear();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -800,7 +829,7 @@ fn pitch_contour_connects_furigana_and_kana() {
     use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
     let ctx = Context::default();
     let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = setup(ui.ctx());
+        setup(ui.ctx());
     });
     set_show_romaji(&ctx, false);
     let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);

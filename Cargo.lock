@@ -1638,6 +1638,7 @@ dependencies = [
  "fsrs",
  "hdrshot-egui-backend",
  "image",
+ "memmap2",
  "msedge-tts",
  "percent-encoding",
  "rand 0.9.5",

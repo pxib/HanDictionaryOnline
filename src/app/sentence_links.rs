@@ -561,7 +561,7 @@ mod tests {
         }
         links.cache.insert(sentence.into(), lookup(sentence));
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = setup(ui.ctx());
+            setup(ui.ctx());
         })
         .textures_delta
         .clear();

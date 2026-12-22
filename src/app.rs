@@ -6,10 +6,12 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+mod charts;
 mod dashboard;
 mod details;
 mod dialogs;
 mod handwriting;
+mod input;
 mod sentence_links;
 mod sentence_quiz;
 mod study;
@@ -34,6 +36,7 @@ enum Page {
     Settings,
 }
 enum Dialog {
+    Charts(charts::Charts),
     Handwriting(Box<handwriting::Pad>),
     ResetHandwriting,
     Remove(usize, usize),
@@ -47,6 +50,8 @@ enum Dialog {
     Sentences,
 }
 
+static FEATURES: std::sync::LazyLock<Vec<data::Feature>> = std::sync::LazyLock::new(data::featured);
+
 pub struct App {
     library: Library,
     path: PathBuf,
@@ -57,8 +62,7 @@ pub struct App {
     last_view: Option<Id>,
     new_results: bool,
     opening_conjugations: bool,
-    art: TextureHandle,
-    art_size: [u32; 2],
+    art: Option<TextureHandle>,
     feature: usize,
     query: String,
     searched: String,
@@ -81,7 +85,7 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &Context, path: PathBuf) -> Self {
-        let (art, art_size) = setup(ctx);
+        setup(ctx);
         let loaded = Library::load(&path);
         let error = loaded.as_ref().err().map(|_| {
             "Could not read library.json. Changes are temporary to protect your file.".to_owned()
@@ -101,10 +105,9 @@ impl App {
             path,
             read_error: error.is_some(),
             error,
-            art,
-            art_size,
+            art: None,
             page: Page::Dictionary,
-            feature: day as usize % data::featured().len(),
+            feature: day as usize % FEATURES.len(),
             toast: None,
             query: String::new(),
             searched: String::new(),
@@ -652,14 +655,26 @@ impl App {
             self.open(Dialog::ResetHandwriting);
         }
     }
+    fn artwork(&mut self, ctx: &Context) -> &TextureHandle {
+        if self
+            .art
+            .as_ref()
+            .is_some_and(|art| (art.size()[1] > 222) != (ctx.pixels_per_point() > 1.0))
+        {
+            self.art = None;
+        }
+        self.art.get_or_insert_with(|| banner_texture(ctx))
+    }
+
     fn banner(&mut self, ui: &mut Ui, margin: f32) {
         let compact = !self.searched.is_empty();
         let r = row(ui, if compact { 110. } else { 222. });
-        let img_width = r.height() * self.art_size[0] as f32 / self.art_size[1] as f32;
+        let art = self.artwork(ui.ctx());
+        let img_width = r.height() * art.aspect_ratio();
         let start = r.right() - img_width;
         ui.painter().rect_filled(r, 0, BG);
         ui.painter().with_clip_rect(r).image(
-            self.art.id(),
+            art.id(),
             rect(pos2(start, r.top()), img_width, r.height()),
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             WHITE,
@@ -675,7 +690,7 @@ impl App {
                 INK,
             );
         }
-        let search = rect(left + vec2(0., if compact { 26. } else { 94. }), w, 58.);
+        let search = rect(left + vec2(0., if compact { 8. } else { 94. }), w, 58.);
         ui.painter().rect_filled(
             search.translate(vec2(0., 3.)),
             11,
@@ -766,8 +781,32 @@ impl App {
         {
             self.search(ui.ctx());
         }
-        if !compact {
-            let mut x = text(ui, left + vec2(1., 182.), "Try", bold(14.), MUTED).right() + 12.;
+        let y = left.y + if compact { 73. } else { 166. };
+        for (offset, width, glyph, label, tab) in [
+            (0., 124., "あ", "Kana chart", charts::Tab::Kana),
+            (132., 108., "部", "Radicals", charts::Tab::Radicals),
+        ] {
+            let r = rect(pos2(left.x + offset, y), width, 32.);
+            let response = hit(ui, r);
+            ui.painter().rect(
+                r,
+                8,
+                hover_color(&response, WHITE, PALE),
+                Stroke::new(1., hover_color(&response, LINE, RED)),
+                StrokeKind::Inside,
+            );
+            center(ui, r.left_center() + vec2(19., 0.), glyph, jp(18.), RED);
+            text(ui, r.left_center() + vec2(35., 0.), label, bold(14.), INK);
+            if response.clicked() {
+                self.open(Dialog::Charts(charts::Charts::new(
+                    ui.ctx(),
+                    tab,
+                    self.query.clone(),
+                )));
+            }
+        }
+        if !compact && w >= 340. {
+            let mut x = text(ui, left + vec2(258., 182.), "Try", bold(14.), MUTED).right() + 9.;
             for term in ["桜", "食べる", "ありがとう", "neko"] {
                 let w = ui
                     .painter()
@@ -775,6 +814,9 @@ impl App {
                     .size()
                     .x
                     + 25.;
+                if x + w > search.right() + 1. {
+                    break;
+                }
                 let chip = rect(pos2(x, left.y + 168.), w, 28.);
                 let response = hit(ui, chip);
                 ui.painter().rect(
@@ -812,7 +854,7 @@ impl App {
             24.,
             RED,
         );
-        let features = data::featured();
+        let features = &*FEATURES;
         let day = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -851,9 +893,13 @@ impl App {
         if width > sentence_width {
             sentence_font.size = (sentence_font.size * sentence_width / width).max(13.);
         }
-        let sentence_layout =
-            self.sentence_links
-                .layout(&primary, sentence, sentence_font, sentence_width, Some(word));
+        let sentence_layout = self.sentence_links.layout(
+            &primary,
+            sentence,
+            sentence_font,
+            sentence_width,
+            Some(word),
+        );
         let card = row(&mut primary, 305. + sentence_layout.size.y);
         panel(&primary, card);
         let p = card.min + vec2(27., 0.);

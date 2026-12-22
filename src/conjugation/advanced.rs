@@ -1,7 +1,7 @@
 use super::groups;
 use super::{Class, PatternForm, PatternMatch, VERBS, to_katakana};
 use crate::dictionary::normalize;
-use std::{collections::HashMap, sync::OnceLock};
+use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 mod classical;
@@ -68,20 +68,23 @@ struct Rule {
     class: Class,
     dictionary_ending: &'static str,
     exact: bool,
-    ending: String,
-    attachment: String,
-    kana_ending: Option<String>,
+    ending: Box<str>,
+    attachment_len: usize,
+    kana_ending: Option<Box<str>>,
     example: &'static Example,
     groups: i32,
     show_in_chart: bool,
     prefix: &'static str,
-    alternate_prefix: Option<&'static str>,
     minimum_root_chars: usize,
-    repeated: Option<String>,
-    expansion: Option<(&'static str, String)>,
+    repeated: Option<Box<str>>,
+    expansion: Option<Box<(&'static str, String)>>,
 }
 
 impl Rule {
+    fn expand_to(&mut self, grammar: &'static str, expanded: String) {
+        self.expansion = Some(Box::new((grammar, expanded)));
+    }
+
     fn applies_to(&self, classes: u64, transitive: bool) -> bool {
         classes & self.class.bit() != 0 && (self.example.number != 82 || transitive)
     }
@@ -92,13 +95,13 @@ impl Rule {
 
     fn find_root<'a>(&self, preceding: &'a str) -> Option<&'a str> {
         let row = preceding.strip_prefix(self.prefix).or_else(|| {
-            self.alternate_prefix
-                .and_then(|prefix| preceding.strip_prefix(prefix))
+            // The honorific prefixes お and ご may both be written 御.
+            preceding.strip_prefix('御')
         })?;
         let root = if let Some(between) = &self.repeated {
             let stems = row.len().checked_sub(between.len())?;
             let (first, rest) = row.split_at_checked(stems / 2)?;
-            if rest.strip_prefix(between)? != first {
+            if rest.strip_prefix(between.as_ref())? != first {
                 return None;
             }
             first
@@ -110,8 +113,8 @@ impl Rule {
 }
 
 struct Inventory {
-    rules: Vec<Rule>,
-    by_ending: HashMap<String, Vec<usize>>,
+    rules: &'static [Rule],
+    by_ending: Vec<(Cow<'static, str>, usize)>,
     max_ending_len: usize,
 }
 
@@ -195,7 +198,7 @@ pub fn forms(spelling: &str, classes: u64, transitive: bool) -> Vec<Form> {
             let between = if katakana && rule.class != Class::SuruNoun {
                 to_katakana(between)
             } else {
-                between.clone()
+                between.to_string()
             };
             format!("{prefix}{between}{prefix}{ending}")
         } else {
@@ -215,7 +218,7 @@ pub fn forms(spelling: &str, classes: u64, transitive: bool) -> Vec<Form> {
             groups: rule.groups,
             expansion: rule
                 .expansion
-                .as_ref()
+                .as_deref()
                 .map(|(_, tail)| format!("{prefix}{tail}")),
         });
     }
@@ -253,22 +256,26 @@ pub(super) fn find(query: &str) -> Matches {
         .chain([query.len()])
     {
         // Empty stems and lexical exceptions require an actual matching dictionary form.
-        let Some(indices) = inventory.by_ending.get(&query[start..]) else {
-            continue;
-        };
-        for &index in indices {
-            let rule = &inventory.rules[index];
+        let suffix = &query[start..];
+        let first = inventory
+            .by_ending
+            .partition_point(|(s, _)| s.as_ref() < suffix);
+        for (ending, index) in &inventory.by_ending[first..] {
+            if ending != suffix {
+                break;
+            }
+            let rule = &inventory.rules[*index];
             let Some(root) = rule.find_root(&query[..start]) else {
                 continue;
             };
             let base = format!("{root}{}", rule.dictionary_ending);
             if !base.is_empty() && base != query {
-                let pattern = rule.expansion.as_ref().map(|(id, tail)| PatternMatch {
+                let pattern = rule.expansion.as_deref().map(|(id, tail)| PatternMatch {
                     id,
                     form: PatternForm::Expanded(format!("{root}{tail}")),
                 });
-                let attachment =
-                    (!rule.attachment.is_empty()).then(|| format!("{root}{}", rule.attachment));
+                let attachment = (rule.attachment_len != 0)
+                    .then(|| format!("{root}{}", &rule.ending[..rule.attachment_len]));
                 matches
                     .entry(base)
                     .or_default()
@@ -281,30 +288,44 @@ pub(super) fn find(query: &str) -> Matches {
 }
 
 fn inventory() -> &'static Inventory {
+    static RULES: OnceLock<Box<[Rule]>> = OnceLock::new();
     static INVENTORY: OnceLock<Inventory> = OnceLock::new();
     INVENTORY.get_or_init(|| {
-        let examples = examples();
-        let mut rules = Vec::new();
-        for &(class, dictionary_ending, polite, negative, past, te) in VERBS {
-            modern::build(
-                examples,
-                &mut rules,
-                (class, dictionary_ending, polite, negative, past, te),
-            );
-        }
-        classical::build(examples, &mut rules);
-        speech::build(examples, &mut rules);
-        let mut by_ending = HashMap::<String, Vec<usize>>::new();
+        let rules = RULES.get_or_init(|| {
+            let examples = examples();
+            // The inventory has about 18,000 rules. Avoid growing through a
+            // sequence of multi-megabyte buffers on the first lookup.
+            let mut rules = Vec::with_capacity(18_100);
+            for &(class, dictionary_ending, polite, negative, past, te) in VERBS {
+                modern::build(
+                    examples,
+                    &mut rules,
+                    (class, dictionary_ending, polite, negative, past, te),
+                );
+            }
+            classical::build(examples, &mut rules);
+            speech::build(examples, &mut rules);
+            rules.into_boxed_slice()
+        });
+        // Most endings are already normalized. Borrow them from the permanent
+        // rules and keep one flat suffix index, ordered by rule number on ties.
+        let mut by_ending = Vec::with_capacity(
+            rules.len() + rules.iter().filter(|r| r.kana_ending.is_some()).count(),
+        );
+        let mut max_ending_len = 0;
         for (index, rule) in rules.iter().enumerate() {
-            by_ending
-                .entry(normalize(&rule.ending))
-                .or_default()
-                .push(index);
-            if let Some(ending) = &rule.kana_ending {
-                by_ending.entry(normalize(ending)).or_default().push(index);
+            for text in std::iter::once(&*rule.ending).chain(rule.kana_ending.as_deref()) {
+                let normalized = normalize(text);
+                max_ending_len = max_ending_len.max(normalized.len());
+                let key = if normalized == text {
+                    Cow::Borrowed(text)
+                } else {
+                    Cow::Owned(normalized)
+                };
+                by_ending.push((key, index));
             }
         }
-        let max_ending_len = by_ending.keys().map(String::len).max().unwrap_or(0);
+        by_ending.sort_unstable();
         Inventory {
             rules,
             by_ending,
@@ -625,19 +646,18 @@ fn add_rule<'a>(
 ) -> &'a mut Rule {
     let ending = format!("{base}{suffix}");
     let reading = format!("{base}{}", kana_suffix(suffix));
-    let kana_ending = (reading != ending).then_some(reading);
+    let kana_ending = (reading != ending).then(|| reading.into_boxed_str());
     rules.push(Rule {
         class,
         dictionary_ending,
         exact,
-        ending,
-        attachment: base.to_owned(),
+        ending: ending.into_boxed_str(),
+        attachment_len: base.len(),
         kana_ending,
         example,
         groups: groups::inventory(example.number),
         show_in_chart: true,
         prefix: "",
-        alternate_prefix: None,
         minimum_root_chars: usize::from(
             !exact && matches!(class, Class::Ichidan | Class::Kureru | Class::SuruNoun),
         ),
