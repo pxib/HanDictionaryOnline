@@ -90,11 +90,11 @@ fn dialogs_scale_and_fade_over_half_a_second() {
     app.open(Dialog::About);
     draw(&mut app, vec![]);
     let layer = app.dialog_layer.unwrap();
-    assert!((ctx.layer_transform_to_global(layer).unwrap().scaling - 1.1).abs() < 0.001);
+    assert!((ctx.layer_transform_to_global(layer).unwrap().scaling - 1.3).abs() < 0.001);
     for _ in 0..5 {
         draw(&mut app, vec![]);
     }
-    assert!((ctx.layer_transform_to_global(layer).unwrap().scaling - 1.025).abs() < 0.001);
+    assert!((ctx.layer_transform_to_global(layer).unwrap().scaling - 1.0375).abs() < 0.001);
     for _ in 0..6 {
         draw(&mut app, vec![]);
     }
@@ -111,10 +111,10 @@ fn dialogs_scale_and_fade_over_half_a_second() {
     }
     let halfway = draw(&mut app, vec![]);
     let faded_width = visible_text(&halfway, "About Kotoba").unwrap().width();
-    assert!((faded_width / full_width - 0.925).abs() < 0.01);
+    assert!((faded_width / full_width - 0.86875).abs() < 0.01);
     assert!(halfway.shapes.iter().any(|shape| {
         matches!(&shape.shape, egui::Shape::Rect(r)
-            if r.fill == Color32::from_black_alpha(25)
+            if r.fill == Color32::from_black_alpha(13)
                 && (r.rect.width() - 1180.).abs() < 0.1
                 && (r.rect.height() - 780.).abs() < 0.1)
     }));
@@ -534,6 +534,132 @@ fn conjugations_open_search_and_close() {
     assert_eq!(app.trail.len(), 1);
 }
 
+fn wait_for_analysis(ctx: &Context, app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if app.sentence_links.prepare(ctx, &app.searched) && app.lookup.poll() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "sentence search timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pin_from_english_sentence_search_reopens_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    app.query = "White clouds float in the blue sky #sentences".into();
+    app.search(&ctx);
+    let sentence = "青空に白い雲が浮かんでいる。";
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !app.lookup.poll() || !app.sentence_links.prepare(&ctx, sentence) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let y = label_position(&ctx, &mut app, sentence).y;
+    click(&ctx, &mut app, 1040., y);
+    let saved = Library::load(&app.path).unwrap();
+    assert_eq!(saved.sentences[0].example.ja, sentence);
+    assert_eq!(saved.sentences[0].word.term, sentence);
+    assert!(!saved.sentences[0].example.focus(&saved.sentences[0].word));
+}
+
+#[test]
+fn search_tabs_preserve_drafts_and_open_local_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    app.library.animations = false;
+    app.query = "日本語".into();
+    click_text(&ctx, &mut app, "Kanji");
+    assert_eq!(app.query, "日本語");
+    assert!(app.searched.is_empty());
+    click_text(&ctx, &mut app, "Search");
+    assert!(app.pending.is_none());
+    label_position(&ctx, &mut app, "On’yomi");
+    click_text(&ctx, &mut app, "Sentences with 日");
+    assert_eq!(app.lookup.mode, search::Mode::Sentences);
+    assert_eq!(app.searched, "日");
+    assert!(app.pending.is_none());
+    app.query = "猫が魚を食べました。".into();
+    app.search(&ctx);
+    wait_for_analysis(&ctx, &mut app);
+    click_text(&ctx, &mut app, "食べました → 食べる");
+    assert_eq!(app.trail.len(), 1);
+    click_text(&ctx, &mut app, "Back to results");
+    label_position(&ctx, &mut app, "Sentence breakdown");
+    click_text(&ctx, &mut app, "Kanji");
+    assert_eq!(app.lookup.mode, search::Mode::Kanji);
+    label_position(&ctx, &mut app, "Words with 猫");
+    assert!(app.pending.is_none());
+    assert!(app.library.recent.is_empty());
+}
+
+#[test]
+fn stroke_preview_returns_to_the_kana_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    click_text(&ctx, &mut app, "Kana chart");
+    click_text(&ctx, &mut app, "う");
+    click_text(&ctx, &mut app, "Stroke order · う");
+    label_position(&ctx, &mut app, "Stroke 1 of 2");
+    frame(&ctx, &mut app, 1180, 780, vec![Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(matches!(app.dialog, Some(Dialog::Charts(_))));
+    // egui measures the returning modal before it becomes interactive.
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Use text");
+    assert_eq!(app.query, "う");
+}
+
+#[test]
+fn stroke_preview_controls_and_navigation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    app.query = "永 #kanji".into();
+    app.search(&ctx);
+    click_text(&ctx, &mut app, "Stroke order");
+    label_position(&ctx, &mut app, "Stroke 1 of 5");
+    click_text(&ctx, &mut app, "Play");
+    click_text(&ctx, &mut app, "Pause");
+    click_text(&ctx, &mut app, "2×");
+    click_text(&ctx, &mut app, "Loop");
+    let timeline = ctx.read_response(Id::unique("stroke timeline")).unwrap().rect;
+    click(&ctx, &mut app, timeline.center().x, timeline.center().y);
+    label_position(&ctx, &mut app, "Stroke 3 of 5");
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&ctx, &mut app, 1180, 780, vec![key(Key::ArrowLeft)]);
+    label_position(&ctx, &mut app, "Stroke 2 of 5");
+    click_text(&ctx, &mut app, "Restart");
+    label_position(&ctx, &mut app, "Stroke 1 of 5");
+    frame(&ctx, &mut app, 1180, 780, vec![key(Key::Escape)]);
+    assert!(app.dialog.is_none());
+    assert_eq!(app.searched, "永");
+    app.show_word(crate::reference::local_matches("猫").remove(0));
+    click_text(&ctx, &mut app, "Stroke order");
+    label_position(&ctx, &mut app, "Stroke order  ·  猫");
+}
+
 #[test]
 fn render() {
     let tmp = tempfile::tempdir().unwrap();
@@ -564,6 +690,10 @@ fn render() {
         ("kanji", 760, 740),
         ("quiz", 1180, 780),
         ("save", 1180, 780),
+        ("kanji_search", 760, 650),
+        ("stroke_order", 760, 540),
+        ("sentence_search", 1180, 780),
+        ("sentence_examples", 760, 650),
         ("results", 1180, 780),
         ("deconjugation", 1180, 780),
         ("deconjugation_small", 760, 540),
@@ -687,7 +817,23 @@ fn render() {
                 app.go(Page::Dictionary);
                 app.open(Dialog::Save(data::featured()[0].0.clone()));
             }
+            "stroke_order" => app.open(Dialog::Strokes(strokes::Preview::sample())),
+            "kanji_search" | "sentence_search" | "sentence_examples" => {
+                app.dialog = None;
+                app.go(Page::Dictionary);
+                app.query = match name {
+                    "kanji_search" => "日本語 #kanji",
+                    "sentence_search" => "猫が魚を食べました。 #sentences",
+                    _ => "猫 #sentences",
+                }
+                .into();
+                app.search(&ctx);
+                if name != "kanji_search" {
+                    wait_for_analysis(&ctx, &mut app);
+                }
+            }
             "results" => {
+                app.lookup = Default::default();
                 app.dialog = None;
                 app.searched = "猫".into();
                 app.query = "猫".into();
@@ -911,6 +1057,66 @@ fn example_sentence_speakers_are_clickable() {
 }
 
 #[test]
+fn example_sentence_particle_and_honorific_previews() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    app.query = "日本語 #sentences".into();
+    app.search(&ctx);
+    wait_for_analysis(&ctx, &mut app);
+    let sentence = "日本語がお上手ですね。";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.sentence_links.prepare(&ctx, sentence) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    output.textures_delta.clear();
+    let line = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == sentence => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    let at = |index: usize| {
+        let row = &line.galley.rows[0];
+        let glyph = &row.glyphs[index];
+        pos2(
+            line.pos.x + row.pos.x + glyph.pos.x + glyph.advance_width / 2.,
+            line.visual_bounding_rect().center().y,
+        )
+    };
+    for (pointer, headword) in [(at(3), "が"), (at(4), "お上手"), (at(6), "お上手")] {
+        frame(
+            &ctx,
+            &mut app,
+            1180,
+            780,
+            vec![Event::PointerMoved(pointer)],
+        );
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+        let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+        output.textures_delta.clear();
+        assert!(visible_text(&output, headword).is_some(), "{headword}");
+        assert!(visible_text(&output, "顔").is_none());
+        let hint = visible_text(&output, "Click to open word page").unwrap();
+        assert!(hint.bottom() < visible_text(&output, "じょうず").unwrap().top());
+    }
+    click(&ctx, &mut app, at(4).x, at(4).y);
+    assert_eq!(app.trail.len(), 1);
+    label_position(&ctx, &mut app, "skill, proficiency, dexterity");
+}
+
+#[test]
 fn featured_sentence_word_preview_and_navigation() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -1021,6 +1227,8 @@ fn make_list_and_finish_quiz() {
     let ctx = Context::default();
     let path = tmp.path().join("test.json");
     let mut app = App::new(&ctx, path.clone());
+    app.library.animations = false;
+    set_animations(&ctx, false);
     frame(&ctx, &mut app, 1180, 780, vec![]);
     click(&ctx, &mut app, 610., 35.);
     assert!(matches!(app.page, Page::Lists));

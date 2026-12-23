@@ -5,6 +5,7 @@ use std::{collections::HashMap, ops::Range, sync::mpsc};
 struct SentenceWord {
     range: Range<usize>,
     word: Word,
+    reading: String,
     ruby: Vec<(Range<usize>, String)>,
     roman: String,
 }
@@ -20,7 +21,10 @@ fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
     if !surface.chars().any(|ch| ch.is_kanji() || ch == '々') {
         return Vec::new();
     }
-    let reading = if surface == word.term {
+    let reading = if surface == word.term
+        || (surface.contains(|ch: char| ch.is_ascii_digit())
+            && dictionary::normalize(surface) == dictionary::normalize(&word.term))
+    {
         Some(word.reading.clone())
     } else {
         crate::reference::conjugated_reading(surface, word)
@@ -70,7 +74,8 @@ fn lookup(sentence: &str) -> Words {
                 .take(range.len())
                 .collect();
             let ruby = sentence_ruby(&surface, &word);
-            let roman = sentence_word_romaji(&surface, &word, &ruby);
+            let reading = surface_reading(&surface, &ruby);
+            let roman = sentence_word_romaji(&surface, &word, &reading);
             let ruby = ruby
                 .into_iter()
                 .map(|(part, reading)| (range.start + part.start..range.start + part.end, reading))
@@ -78,6 +83,7 @@ fn lookup(sentence: &str) -> Words {
             SentenceWord {
                 range,
                 word,
+                reading,
                 ruby,
                 roman,
             }
@@ -85,16 +91,7 @@ fn lookup(sentence: &str) -> Words {
         .collect()
 }
 
-fn sentence_word_romaji(surface: &str, word: &Word, ruby: &[(Range<usize>, String)]) -> String {
-    use wana_kana::ConvertJapanese;
-    if word.pos.iter().any(|pos| pos == "prt") {
-        match surface {
-            "は" => return "wa".into(),
-            "へ" => return "e".into(),
-            "を" => return "o".into(),
-            _ => {}
-        }
-    }
+fn surface_reading(surface: &str, ruby: &[(Range<usize>, String)]) -> String {
     let chars: Vec<_> = surface.chars().collect();
     let mut reading = String::new();
     let mut cursor = 0;
@@ -104,6 +101,19 @@ fn sentence_word_romaji(surface: &str, word: &Word, ruby: &[(Range<usize>, Strin
         cursor = range.end;
     }
     reading.extend(&chars[cursor..]);
+    reading
+}
+
+fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
+    use wana_kana::ConvertJapanese;
+    if word.pos.iter().any(|pos| pos == "prt") {
+        match surface {
+            "は" => return "wa".into(),
+            "へ" => return "e".into(),
+            "を" => return "o".into(),
+            _ => {}
+        }
+    }
     if word.inflection.is_some()
         && surface.ends_with("ないでください")
         && let Some(base) = reading.strip_suffix("ください")
@@ -111,25 +121,34 @@ fn sentence_word_romaji(surface: &str, word: &Word, ruby: &[(Range<usize>, Strin
         return format!("{} kudasai", base.to_romaji());
     }
     // The dictionary also lists complete copula/question combinations.
-    if let Some(base) = surface.strip_suffix(['か', 'ね', 'よ'])
-        && matches!(
-            base,
-            "です"
-                | "でした"
-                | "でしょう"
-                | "だ"
-                | "だった"
-                | "だろう"
-                | "ます"
-                | "ました"
-                | "ません"
-        )
+    if let Some(particle @ ('か' | 'ね' | 'よ')) = surface.chars().last()
+        && let Some(stem) = surface.strip_suffix(particle)
+        && let Some(sound) = reading.strip_suffix(particle)
     {
-        return format!(
-            "{} {}",
-            base.to_romaji(),
-            surface.chars().last().unwrap().to_string().to_romaji()
-        );
+        for ending in [
+            "です",
+            "でした",
+            "でしょう",
+            "だ",
+            "だった",
+            "だろう",
+            "ます",
+            "ました",
+            "ません",
+        ] {
+            if let (Some(base), Some(kana)) =
+                (stem.strip_suffix(ending), sound.strip_suffix(ending))
+                && (base.is_empty() || word.pos.iter().any(|p| p == "exp"))
+            {
+                let mut parts = Vec::new();
+                if !base.is_empty() {
+                    parts.push(crate::reference::segmented_romaji(base, kana));
+                }
+                parts.push(ending.to_romaji());
+                parts.push(particle.to_string().to_romaji());
+                return parts.join(" ");
+            }
+        }
     }
     // Adverbial forms such as 元気に and 一緒に retain a separate に
     // in romaji even if they are linked as one dictionary entry.
@@ -149,7 +168,7 @@ fn sentence_word_romaji(surface: &str, word: &Word, ruby: &[(Range<usize>, Strin
             crate::reference::segmented_romaji(base, base_reading)
         );
     }
-    crate::reference::segmented_romaji(surface, &reading)
+    crate::reference::segmented_romaji(surface, reading)
 }
 
 fn romaji_job(
@@ -254,6 +273,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contextual_readings_and_particle_boundaries() {
+        let mut failures = Vec::new();
+        for (sentence, expected) in [
+            ("日本語がお上手ですね。", "nihongo ga ojouzu desu ne."),
+            (
+                "日本語には敬語があります。",
+                "nihongo ni wa keigo ga arimasu.",
+            ),
+            ("歌がお上手です。", "uta ga ojouzu desu."),
+            ("私がお金を払う。", "watashi ga okane o harau."),
+            ("母にお茶を出す。", "haha ni ocha o dasu."),
+            ("今日はいい天気ですね。", "kyou wa ii tenki desu ne."),
+            (
+                "こんにちは、私は学生です。",
+                "konnichiwa, watashi wa gakusei desu.",
+            ),
+            ("今晩は寒いです。", "konban wa samui desu."),
+            ("こんばんは。", "konbanwa."),
+            ("これは私の本です。", "kore wa watashi no hon desu."),
+            (
+                "彼は今何をしていますか？",
+                "kare wa ima nani o shite imasu ka?",
+            ),
+            ("何ですか？", "nan desu ka?"),
+            ("何時に帰りますか。", "nanji ni kaerimasu ka."),
+            ("今は午後3時です。", "ima wa gogo sanji desu."),
+            ("４時に起きる。", "yoji ni okiru."),
+            ("今日は一月一日です。", "kyou wa ichigatsu tsuitachi desu."),
+            ("一日中雨だった。", "ichinichijuu ame datta."),
+            (
+                "東京に行ったことがあります。",
+                "toukyou ni itta koto ga arimasu.",
+            ),
+            ("実験を行った。", "jikken o okonatta."),
+            ("お腹が空いた。", "onaka ga suita."),
+            ("席が空いた。", "seki ga aita."),
+            (
+                "この本は面白かったです。",
+                "kono hon wa omoshirokatta desu.",
+            ),
+            (
+                "彼は明日来ると思います。",
+                "kare wa ashita kuru to omoimasu.",
+            ),
+            (
+                "子供たちは公園で遊んでいます。",
+                "kodomotachi wa kouen de asonde imasu.",
+            ),
+            ("お元気ですか。", "ogenki desu ka."),
+        ] {
+            let words = lookup(sentence);
+            let actual = romaji_job(sentence, &words, &[], 600., 14.).text;
+            if actual != expected {
+                failures.push(format!("{sentence} {actual} != {expected}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn subject_particle_and_honorific_have_separate_word_links() {
+        let sentence = "日本語がお上手ですね。";
+        let words = lookup(sentence);
+        let particle = &words[1];
+        assert_eq!(particle.range, 3..4);
+        assert_eq!(particle.word.term, "が");
+        assert!(particle.word.pos.iter().any(|pos| pos == "prt"));
+        let adjective = &words[2];
+        assert_eq!(adjective.range, 4..7);
+        assert_eq!(adjective.word.term, "お上手");
+        assert_eq!(adjective.reading, "おじょうず");
+        assert_eq!(adjective.ruby, vec![(5..7, "じょうず".into())]);
+        assert!(!words.iter().any(|entry| entry.word.term == "顔"));
+        let smile = lookup("彼の笑顔。");
+        assert!(smile.iter().any(|entry| entry.word.term == "笑顔"));
+    }
+
+    #[test]
+    fn surface_readings_preserve_the_dictionary_links() {
+        for (sentence, term, reading) in [
+            ("学校へ行った。", "行く", "いった"),
+            ("実験を行った。", "行う", "おこなった"),
+            ("来ませんでした。", "来る", "きませんでした"),
+            ("何をしていますか。", "為る", "して"),
+            ("本を読んでいます。", "居る", "います"),
+            ("わたしはがくせいです。", "私", "わたし"),
+            ("今は午後3時です。", "３時", "さんじ"),
+        ] {
+            let words = lookup(sentence);
+            assert!(
+                words
+                    .iter()
+                    .any(|w| w.word.term == term && w.reading == reading),
+                "{sentence}: {:?}",
+                words
+                    .iter()
+                    .map(|w| (&w.word.term, &w.reading))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn focus_highlights_repeated_words_and_inflections() {
         let cat = Word::new("猫", "ねこ", "cat", "Noun");
         assert_eq!(
@@ -265,6 +387,7 @@ mod tests {
         let words = vec![SentenceWord {
             range: 2..7,
             word: eat.clone(),
+            reading: "たべました".into(),
             ruby: vec![(2..3, "た".into())],
             roman: "tabemashita".into(),
         }];
@@ -699,7 +822,65 @@ fn layout_row(
     )
 }
 
+fn word_preview(response: &egui::Response, sentence: Rect, word: &Word) {
+    use egui::{RichText, Tooltip, emath::RectAlign};
+
+    let mut tooltip = Tooltip::for_enabled(response);
+    if !tooltip.popup.is_open() {
+        return;
+    }
+    // Keep the popup aligned to the word horizontally, but clear the
+    // furigana above the sentence and the romaji below it.
+    let mut anchor = response.interact_rect;
+    anchor.min.y = sentence.top();
+    anchor.max.y = sentence.bottom();
+    if let Some(transform) = response.ctx.layer_transform_to_global(response.layer_id) {
+        anchor = transform * anchor;
+    }
+    let frame = Frame::popup(&response.ctx.global_style())
+        .fill(WHITE)
+        .stroke(Stroke::new(1., LINE))
+        .corner_radius(10)
+        .inner_margin(12);
+    tooltip.popup = tooltip
+        .popup
+        .anchor(anchor)
+        .align(RectAlign::TOP_START)
+        .frame(frame);
+    tooltip.gap(7.).width(320.).show(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8., 4.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&word.term).font(jp(22.)).color(INK));
+            if word.reading != word.term && !word.reading.is_empty() {
+                ui.label(RichText::new(&word.reading).font(jp(15.)).color(MUTED));
+            }
+            if !word.kind.is_empty() {
+                ui.label(RichText::new(&word.kind).font(bold(13.)).color(GREEN));
+            }
+        });
+        for meaning in word.meanings.iter().take(3) {
+            ui.label(RichText::new(meaning).font(font(15.)).color(INK));
+        }
+        ui.label(
+            RichText::new("Click to open word page")
+                .font(font(12.))
+                .color(MUTED),
+        );
+    });
+}
+
 impl SentenceLinks {
+    pub(super) fn vocabulary(
+        &self,
+        sentence: &str,
+    ) -> impl Iterator<Item = (Range<usize>, &Word, &str)> {
+        self.cache
+            .get(sentence)
+            .into_iter()
+            .flatten()
+            .map(|entry| (entry.range.clone(), &entry.word, entry.reading.as_str()))
+    }
+
     /// Accept the original spelling or the displayed kana for each ruby span.
     /// A missing or ambiguous reading simply leaves the learner to compare.
     pub(super) fn matches_transcript(&self, sentence: &str, input: &str) -> bool {
@@ -775,6 +956,18 @@ impl SentenceLinks {
         base_font: FontId,
         width: f32,
         focus: Option<&Word>,
+    ) -> SentenceLayout {
+        self.layout_with_romaji(ui, sentence, base_font, width, focus, focus.is_some())
+    }
+
+    pub(super) fn layout_with_romaji(
+        &mut self,
+        ui: &Ui,
+        sentence: &str,
+        base_font: FontId,
+        width: f32,
+        focus: Option<&Word>,
+        include_romaji: bool,
     ) -> SentenceLayout {
         self.poll();
         use wana_kana::IsJapaneseChar;
@@ -885,7 +1078,7 @@ impl SentenceLinks {
             d.get_temp::<bool>(Id::unique("show_romaji"))
                 .unwrap_or(true)
         });
-        let roman = if focus.is_some() && show_romaji {
+        let roman = if include_romaji && show_romaji {
             let job = words
                 .map(|words| {
                     romaji_job(
@@ -963,10 +1156,10 @@ impl SentenceLinks {
             painter.galley(origin + vec2(0., *y), roman.clone(), MUTED);
         }
         let sentence = &layout.sentence;
+        let sentence_bounds = Rect::from_min_size(origin, layout.size).intersect(clip);
         let Some(words) = self.cache.get(sentence) else {
-            let bounds = Rect::from_min_size(origin, layout.size).intersect(clip);
-            let response = ui.interact(bounds, id, egui::Sense::hover());
-            if ui.is_rect_visible(bounds) && crate::reference::available() {
+            let response = ui.interact(sentence_bounds, id, egui::Sense::hover());
+            if ui.is_rect_visible(sentence_bounds) && crate::reference::available() {
                 if self.prepare(ui.ctx(), sentence) {
                     ui.ctx().request_repaint();
                 }
@@ -1021,28 +1214,7 @@ impl SentenceLinks {
                 if response.clicked() {
                     selected = Some(word.clone());
                 }
-                response.on_hover_ui(|ui| {
-                    ui.set_max_width(320.);
-                    ui.label(egui::RichText::new(&word.term).font(jp(22.)).color(INK));
-                    if word.reading != word.term && !word.reading.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&word.reading)
-                                .font(jp(15.))
-                                .color(MUTED),
-                        );
-                    }
-                    if !word.kind.is_empty() {
-                        ui.label(egui::RichText::new(&word.kind).color(GREEN));
-                    }
-                    for meaning in word.meanings.iter().take(3) {
-                        ui.label(meaning);
-                    }
-                    ui.label(
-                        egui::RichText::new("Click to open word page")
-                            .small()
-                            .color(MUTED),
-                    );
-                });
+                word_preview(&response, sentence_bounds, word);
             }
         }
         selected

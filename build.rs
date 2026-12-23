@@ -13,9 +13,11 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/fuji.png");
     println!("cargo:rerun-if-changed=assets/study-kanji.json.gz");
     println!("cargo:rerun-if-changed=assets/handwriting.json.gz");
+    println!("cargo:rerun-if-changed=assets/stroke-curves.json.gz");
     build_pitch(out);
     build_kanji(out);
     build_templates(out);
+    build_preview_curves(out);
 
     // Match the full banner's 222 logical pixels at normal and high DPI.
     let art = image::open("assets/fuji.png").unwrap();
@@ -78,6 +80,28 @@ fn build_templates(out: &Path) {
         }
     }
     fs::write(out.join("strokes.bin"), data).unwrap();
+}
+
+fn build_preview_curves(out: &Path) {
+    let source = fs::File::open("assets/stroke-curves.json.gz").unwrap();
+    let entries: BTreeMap<char, Vec<Vec<[i16; 2]>>> =
+        serde_json::from_reader(GzDecoder::new(source)).unwrap();
+    let mut index = Vec::new();
+    let mut data = Vec::new();
+    for (ch, strokes) in entries {
+        index.extend((ch as u32).to_le_bytes());
+        index.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+        assert!(!strokes.is_empty());
+        data.push(u8::try_from(strokes.len()).unwrap());
+        for stroke in strokes {
+            // One initial point followed by two controls and an endpoint per cubic.
+            assert!(stroke.len() >= 4 && stroke.len() % 3 == 1);
+            data.push(u8::try_from(stroke.len() / 3).unwrap());
+            data.extend(stroke.into_iter().flatten().flat_map(i16::to_le_bytes));
+        }
+    }
+    fs::write(out.join("curves.index"), index).unwrap();
+    fs::write(out.join("curves.bin"), data).unwrap();
 }
 
 fn build_pitch(out: &Path) {

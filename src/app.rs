@@ -12,8 +12,10 @@ mod details;
 mod dialogs;
 mod handwriting;
 mod input;
+mod search;
 mod sentence_links;
 mod sentence_quiz;
+mod strokes;
 mod study;
 #[cfg(test)]
 mod tests;
@@ -48,6 +50,7 @@ enum Dialog {
     History,
     Conjugations,
     Sentences,
+    Strokes(strokes::Preview),
 }
 
 static FEATURES: std::sync::LazyLock<Vec<data::Feature>> = std::sync::LazyLock::new(data::featured);
@@ -65,6 +68,7 @@ pub struct App {
     feature: usize,
     query: String,
     searched: String,
+    lookup: search::State,
     pending: Option<dictionary::Pending>,
     pronunciation: Option<audio::Pending>,
     results: Vec<Word>,
@@ -112,6 +116,7 @@ impl App {
             toast: None,
             query: String::new(),
             searched: String::new(),
+            lookup: Default::default(),
             pending: None,
             pronunciation: None,
             results: Vec::new(),
@@ -207,6 +212,7 @@ impl App {
         self.dialog = Some(d);
     }
     fn clear(&mut self) {
+        self.lookup.reset_results();
         self.searched.clear();
         self.query.clear();
         self.results.clear();
@@ -214,11 +220,20 @@ impl App {
         self.pending = None;
     }
     fn search(&mut self, ctx: &Context) {
+        self.lookup.apply_tag(&mut self.query);
         let q = self.query.trim().to_owned();
         if q.is_empty() {
             self.clear();
             return;
         }
+        if self.lookup.mode != search::Mode::Words {
+            self.pending = None;
+            self.results.clear();
+            self.searched = q;
+            self.lookup.start(ctx, &self.searched, &self.library);
+            return;
+        }
+        self.lookup.reset_results();
         if self.pending.is_some() && self.searched == q {
             return;
         }
@@ -303,6 +318,7 @@ impl App {
     }
     pub fn ui(&mut self, ui: &mut Ui) {
         self.poll();
+        self.lookup.poll();
         if let Some(pending) = &self.pronunciation {
             let finished = match pending.result.try_recv() {
                 Ok(result) => Some(result),
@@ -365,6 +381,7 @@ impl App {
             .id_salt((
                 self.page,
                 &self.searched,
+                self.lookup.mode,
                 self.quiz
                     .as_ref()
                     .filter(|_| self.page == Page::Quiz)
@@ -421,6 +438,7 @@ impl App {
         text(ui, left + vec2(49., -1.), "Kotoba", title(25.), INK);
         if hit(ui, rect(left - vec2(0., 23.), 150., 46.)).clicked() {
             self.go(Page::Dictionary);
+            self.lookup.mode = search::Mode::Words;
             self.clear();
         }
         let compact = r.width() < 910.;
@@ -690,7 +708,7 @@ impl App {
         if !compact {
             text(
                 ui,
-                left + vec2(0., 53.),
+                left + vec2(0., 31.),
                 "Japanese Dictionary",
                 title(if w < 430. { 31. } else { 37. }),
                 INK,
@@ -742,13 +760,9 @@ impl App {
                 .font(font(17.))
                 .align(egui::Align2::LEFT_CENTER)
                 .hint_text(
-                    egui::RichText::new(if edit_rect.width() < 282. {
-                        "Search Japanese…"
-                    } else {
-                        "Search kanji, kana, romaji, or English"
-                    })
-                    .font(font(16.))
-                    .color(MUTED),
+                    egui::RichText::new(self.lookup.mode.hint(edit_rect.width()))
+                        .font(font(16.))
+                        .color(MUTED),
                 ),
         );
         if self.dialog.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
@@ -788,11 +802,12 @@ impl App {
             self.search(ui.ctx());
         }
         let y = left.y + if compact { 73. } else { 166. };
+        self.search_tabs(ui, pos2(left.x, y));
         for (offset, width, glyph, label, tab) in [
             (0., 124., "あ", "Kana chart", charts::Tab::Kana),
             (132., 108., "部", "Radicals", charts::Tab::Radicals),
         ] {
-            let r = rect(pos2(left.x + offset, y), width, 32.);
+            let r = rect(pos2(left.x + (w - 240.).max(278.) + offset, y), width, 32.);
             let response = hit(ui, r);
             ui.painter().rect(
                 r,
@@ -812,8 +827,8 @@ impl App {
             }
         }
         if !compact && w >= 340. {
-            let mut x = text(ui, left + vec2(258., 182.), "Try", bold(14.), MUTED).right() + 9.;
-            for term in ["桜", "食べる", "ありがとう", "neko"] {
+            let mut x = text(ui, left + vec2(0., 70.), "Try", bold(14.), MUTED).right() + 9.;
+            for term in self.lookup.mode.suggestions() {
                 let w = ui
                     .painter()
                     .layout_no_wrap(term.into(), font(14.), INK)
@@ -823,7 +838,7 @@ impl App {
                 if x + w > search.right() + 1. {
                     break;
                 }
-                let chip = rect(pos2(x, left.y + 168.), w, 28.);
+                let chip = rect(pos2(x, left.y + 56.), w, 28.);
                 let response = hit(ui, chip);
                 ui.painter().rect(
                     chip,
@@ -1076,6 +1091,7 @@ impl App {
                 }
                 if button(ui, rect(pos2(x, head.top()), w, 32.), q, None, Outline) {
                     self.query = q.clone();
+                    self.lookup.mode = search::Mode::Words;
                     self.search(ui.ctx());
                     break;
                 }

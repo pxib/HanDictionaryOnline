@@ -20,6 +20,28 @@ Inflected searches such as 取り戻せなかった show the matching dictionary
 
 To disable transitions and the search spinner, clear **Enable animations** under **Settings → Motion**. Kotoba saves this preference and keeps the search status visible.
 
+## Search modes
+
+Choose a tab under the search box. Switching tabs after a search looks up the same text in the new mode. If you have edited the text, press **Enter** to submit it. You can also type a tag before or after the query, such as `日本語 #kanji`, `猫#sentences` or `#words 桜`.
+
+- **Words** looks up vocabulary on Jisho and in the local dictionary. Japanese sentences with punctuation also show a word breakdown.
+- **Kanji** finds the individual characters in a word or phrase, in order. Try **日本語**, **みず**, **mizu**, or **water**. The embedded KANJIDIC2 data provides readings, meanings, stroke counts and radicals offline. Use the buttons on a character to search for words or sentences.
+- **Sentences** searches local Japanese examples and English translations, including pinned and featured sentences. Install `reference.bin` for the larger example collection, furigana and clickable vocabulary. Paste **猫が魚を食べました。** to see the recognized words and open **食べました → 食べる**. The breakdown is an estimate. English translations appear for matching examples.
+
+Kanji and sentence searches run locally. For more examples, **Search Tatoeba** sends the Japanese query to Tatoeba. Switching to **Words** runs a regular Jisho lookup. Use **+** to pin a translated example for sentence practice.
+
+Sentence breakdowns show the kana for the form you entered. For example, **学校へ行った** shows **いった** and links to **行く**, while **実験を行った** shows **おこなった** and links to **行う**. The parser also uses context for greetings, time expressions, counters and particles. Ambiguous readings and names can still be incorrect.
+
+## Stroke order
+
+Select **Stroke order** in a kanji search result or a word page’s kanji breakdown. In **Kana chart** and **Radicals**, insert a character and use **Stroke order** above the chart. Closing the preview returns to your draft.
+
+![Stroke order preview for 永](assets/stroke-order.png)
+
+The red line follows the current stroke. Drag the timeline, use **←** or **→** to step, and press **Space** to play or pause. **Restart** plays from the beginning. Choose **0.5×**, **1×** or **2×**, switch the pale **Guide** on or off, or enable **Loop** for repeated practice. Playback starts paused when **Enable animations** is off.
+
+The player uses the embedded KanjiVG paths and works offline without `reference.bin`. Some rare characters have no template. See [data credits](assets/SOURCES.md) for coverage and licensing.
+
 ## Kana chart and radicals
 
 Open **Kana chart** or **Radicals** below the Dictionary search box. Both work offline without `reference.bin`.
@@ -46,7 +68,7 @@ Recognition runs on your device without `reference.bin`. Every installation incl
 
 Kotoba stores up to 512 character choices and compact shape signatures in your local `library.json`. People using the same library share those preferences. Separate Windows accounts normally have separate libraries. Your choices leave the shared model unchanged. Kotoba relearns preferred matches when you upgrade from the original 16-epoch model. The updates for joined 光 and modern handwriting preserve preferences learned with the 26-epoch model. Your personalization and stabilizer settings carry over.
 
-Turn off **Personalize handwriting matches** to pause learning and ignore saved preferences, or choose **Reset handwriting** to erase them. Kotoba never saves the original pen strokes or sends the handwriting data to a service. Submitted search text goes to Jisho as usual.
+Turn off **Personalize handwriting matches** to pause learning and ignore saved preferences, or choose **Reset handwriting** to erase them. Kotoba never saves the original pen strokes or sends the handwriting data to a service. The selected search mode determines where the submitted text goes.
 
 ## Learning with Dashboard
 
@@ -100,9 +122,9 @@ Examples, usage notes and conjugations depend on the entry. Select **View conjug
 
 ## Data and network
 
-- Submitted searches go to [Jisho](https://jisho.org) over HTTPS in a background thread. A lookup shows the first page of results with each entry's matching or first written form, reading and English senses. When a deconjugation is verified, recovered entries and exact headword matches appear first, with other results available under a collapsed **Other results** section. Availability depends on this third-party service.
+- **Words** searches go to [Jisho](https://jisho.org) over HTTPS in a background thread. A lookup shows the first page of results with each entry's matching or first written form, reading and English senses. When a deconjugation is verified, recovered entries and exact headword matches appear first, with other results available under a collapsed **Other results** section. Availability depends on this third-party service.
 - Saved lists, quiz totals, FSRS schedules, daily answer counts and up to 30 successful searches are stored locally in `%LOCALAPPDATA%\Kotoba\data\library.json` on Windows. Use **ⓘ → Copy library location** for the exact path. Older libraries retain their lists and totals. Per-skill schedules and daily history begin with your first answer in this version. Close the app before restoring a backup. The file is ordinary JSON.
-- **History** opens cached results without a network request. Clearing history removes these cached results and keeps saved lists. Partial matches in saved, cached and starter vocabulary work offline. With `reference.bin`, offline searches also cover exact Japanese spellings and readings, inflected forms such as 食べました, and romaji converted to hiragana. Without the file, Kotoba verifies deconjugation candidates using Jisho's grammatical labels and generates conjugations from available part-of-speech information. Additional dictionary examples, alternative spellings, lexical romaji spacing and kanji details require the reference file. Broad English searches need Jisho.
+- **History** opens cached results without a network request. Clearing history removes these cached results and keeps saved lists. Partial matches in saved, cached and starter vocabulary work offline. With `reference.bin`, offline searches also cover exact Japanese spellings and readings, inflected forms such as 食べました, and romaji converted to hiragana. Without the file, Kotoba verifies deconjugation candidates using Jisho's grammatical labels and generates conjugations from available part-of-speech information. Additional dictionary examples, alternative spellings, lexical romaji spacing and lists of related words require the reference file. Broad English word searches need Jisho.
 - When loading fails, the app protects the existing file by disabling writes and displays a warning. Back up the file before repairing it.
 
 ## Build and test

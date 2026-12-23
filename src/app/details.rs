@@ -1,6 +1,7 @@
 use super::*;
 use crate::conjugation::advanced::Section;
-use crate::reference::{Details, Kanji};
+use crate::kanji::Kanji;
+use crate::reference::Details;
 use crate::tatoeba;
 use egui::FontId;
 
@@ -21,7 +22,7 @@ pub(super) struct WordPage {
 }
 
 impl App {
-    fn pin_example(
+    pub(super) fn pin_example(
         &mut self,
         ui: &mut Ui,
         r: Rect,
@@ -441,7 +442,7 @@ impl App {
         if !crate::reference::available() {
             para(
                 &mut main,
-                "Add reference.bin for additional examples, spellings and kanji details.",
+                "Add reference.bin for additional examples, spellings and related words.",
                 font(15.),
                 MUTED,
             );
@@ -666,6 +667,9 @@ impl App {
                     }
                     let (ch, k) = &d.kanji[state.selected];
                     kanji_panel(ui, *ch, k);
+                    ui.add_space(6.);
+                    let area = row(ui, 36.);
+                    self.stroke_button(ui, area, *ch);
                 });
             }
             if let Some((ch, k)) = d.kanji.get(state.selected) {
@@ -1173,7 +1177,7 @@ fn heading(ui: &mut Ui, i: Icon, label: &str) {
     text(ui, r.left_center() + vec2(30., 0.), label, bold(20.), INK);
     ui.add_space(12.);
 }
-fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(WHITE)
         .stroke(Stroke::new(1., LINE))
@@ -1185,7 +1189,7 @@ fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
         });
     ui.add_space(15.);
 }
-fn para(ui: &mut Ui, value: &str, f: FontId, c: Color32) {
+pub(super) fn para(ui: &mut Ui, value: &str, f: FontId, c: Color32) {
     let galley = ui
         .painter()
         .layout(value.to_owned(), f, c, ui.available_width());
@@ -1205,7 +1209,7 @@ fn key_value(ui: &mut Ui, label: &str, value: &str) {
     text(ui, r.min + vec2(0., 15.), label, bold(14.), MUTED);
     ui.painter().galley(r.min + vec2(90., 3.), galley, INK);
 }
-fn kanji_panel(ui: &mut Ui, ch: char, k: &Kanji) {
+pub(super) fn kanji_panel(ui: &mut Ui, ch: char, k: &Kanji) {
     let r = row(ui, 69.);
     let tile = rect(r.min, 60., 60.);
     ui.painter().rect_filled(tile, 10, rgb(236, 241, 245));

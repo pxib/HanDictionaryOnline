@@ -1,14 +1,17 @@
 //! Embedded character data shared by quizzes and the radical browser.
 use serde::Deserialize;
 use std::sync::OnceLock;
+use wana_kana::ConvertJapanese;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Kanji {
     pub strokes: u8,
     pub radical: Option<u8>,
     pub meanings: Vec<String>,
     pub on: Vec<String>,
     pub kun: Vec<String>,
+    #[serde(default)]
+    pub(crate) words: Vec<[String; 2]>,
 }
 
 // Search by code point and decode only characters actually used for study.
@@ -61,6 +64,60 @@ pub fn radical_matches(index: usize) -> &'static [[u8; 3]] {
 pub fn character([_, lo, hi]: [u8; 3]) -> char {
     let row = INDEX[u16::from_le_bytes([lo, hi]) as usize];
     char::from_u32(u32::from_le_bytes(row[..4].try_into().unwrap())).unwrap()
+}
+
+/// A Japanese phrase selects its characters in reading order. For readings
+/// and English glosses, prefer exact matches over words within a gloss.
+pub fn search(query: &str) -> Vec<char> {
+    let mut chars = Vec::new();
+    for ch in query.chars() {
+        if kanji(ch).is_some() && !chars.contains(&ch) {
+            chars.push(ch);
+        }
+    }
+    let query = crate::dictionary::normalize(query.trim());
+    if !chars.is_empty() || query.is_empty() {
+        return chars;
+    }
+    let kana = query.to_hiragana();
+    let mut matches = Vec::new();
+    for row in INDEX {
+        let ch = char::from_u32(u32::from_le_bytes(row[..4].try_into().unwrap())).unwrap();
+        let k = kanji(ch).unwrap();
+        let rank = if k.meanings.iter().any(|s| s.eq_ignore_ascii_case(&query)) {
+            0
+        } else if k.readings().any(|s| {
+            let reading = crate::dictionary::normalize(s.trim_matches('-'));
+            reading.replace('.', "") == kana
+                || reading
+                    .split_once('.')
+                    .is_some_and(|(stem, _)| stem == kana)
+        }) {
+            1
+        } else if k
+            .meanings
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains(&query))
+        {
+            2
+        } else {
+            continue;
+        };
+        matches.push((rank, k.on.is_empty() || k.kun.is_empty(), k.strokes, ch));
+    }
+    matches.sort_unstable();
+    matches.into_iter().map(|(_, _, _, ch)| ch).collect()
+}
+
+#[test]
+fn direct_search_preserves_order_and_matches_readings_and_glosses() {
+    assert_eq!(search("日本の日本語"), ['日', '本', '語']);
+    assert_eq!(search("Water")[0], '水');
+    for q in ["みず", "ミズ", "mizu", "スイ"] {
+        assert!(search(q).contains(&'水'));
+    }
+    assert!(search("たべる").contains(&'食'));
+    assert!(search(" ").is_empty());
 }
 
 #[test]

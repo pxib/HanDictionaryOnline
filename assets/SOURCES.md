@@ -8,9 +8,11 @@ The optional reference indexes Japanese spellings and readings, associates Engli
 
 The embedded `study-kanji.json.gz` contains the KANJIDIC2 English meanings, Japanese on and kun readings, radical numbers and stroke counts from `reference.bin`, with the attribution and CC BY-SA 4.0 licence above. Run `py -3 tools/build_study_kanji.py` after rebuilding the index to refresh the exercise data, then rebuild Kotoba. The application can use these fields without the optional external index.
 
-## Handwriting
+## Handwriting and stroke order
 
 The stroke templates in `handwriting.json.gz` are adapted from [KanjiVG](https://kanjivg.tagaini.net/), copyright © 2009–2013 Ulrich Apel, and distributed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). The conversion selects 6,608 Japanese characters and symbols, approximates the Bézier curves with polylines, rounds their coordinates and retains stroke order. It omits the component metadata.
+
+The stroke player uses `stroke-curves.json.gz`, adapted from the same KanjiVG release under CC BY-SA 3.0. It preserves the cubic Bézier control points for those characters to 0.01 units on the original 109-unit grid. The player samples the curves when the preview opens and uses the same points for the guide and the animated line.
 
 To rebuild, download [kanjivg-20260714.xml.gz](https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714.xml.gz) into `target`, run `py -3 tools/build_handwriting.py`, then rebuild Kotoba.
 

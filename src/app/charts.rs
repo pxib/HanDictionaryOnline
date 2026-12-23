@@ -27,15 +27,24 @@ impl App {
     ) -> egui::LayerId {
         let id = Id::unique("character charts");
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
+        let mut preview = None;
         let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
-            charts.show(ui, self.library.show_romaji)
+            charts.show(ui, &self.library, &mut preview)
         });
         if modal.should_close() {
             return modal.response.layer_id;
         }
         match modal.inner {
             Action::Cancel => {}
-            Action::Stay => self.dialog = Some(Dialog::Charts(charts)),
+            Action::Stay => {
+                if let Some(mut preview) = preview {
+                    preview.return_to = Some(Box::new(charts));
+                    self.open(Dialog::Strokes(preview));
+                    ctx.request_repaint();
+                } else {
+                    self.dialog = Some(Dialog::Charts(charts));
+                }
+            }
             Action::Insert | Action::Search => self.accept_draft(ctx, charts.draft, modal.inner),
         }
         modal.response.layer_id
@@ -54,7 +63,12 @@ impl Charts {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, romaji: bool) -> Action {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        library: &Library,
+        preview: &mut Option<strokes::Preview>,
+    ) -> Action {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 76.).min(792.));
         let head = row(ui, 40.);
@@ -87,6 +101,19 @@ impl Charts {
                     RED,
                 );
             }
+        }
+        let end = input::selection(ui.ctx(), self.draft.chars().count()).end.0;
+        if let Some(ch) = self.draft.chars().nth(end.saturating_sub(1))
+            && let Some(paths) = strokes::stroke_order(ch)
+            && button(
+                ui,
+                rect(head.min + vec2(266., 2.), 142., 34.),
+                &format!("Stroke order · {ch}"),
+                None,
+                Outline,
+            )
+        {
+            *preview = Some(strokes::Preview::new(ch, paths(), library.animations));
         }
         if button(
             ui,
@@ -131,7 +158,12 @@ impl Charts {
                         },
                     );
                 }
-                kana::chart(&mut body, self.katakana, romaji, &mut self.rare_kana)
+                kana::chart(
+                    &mut body,
+                    self.katakana,
+                    library.show_romaji,
+                    &mut self.rare_kana,
+                )
             }
             Tab::Radicals => self
                 .radicals

@@ -28,6 +28,10 @@ impl App {
             bold(21.),
             INK,
         );
+        if self.lookup.mode != search::Mode::Words {
+            self.search_results(ui, head);
+            return;
+        }
         let status = ui.painter().text(
             head.right_center(),
             egui::Align2::RIGHT_CENTER,
@@ -41,6 +45,18 @@ impl App {
             egui::Spinner::new().color(RED).paint_at(ui, spinner);
         }
         ui.add_space(16.);
+        if self.show_word_breakdown() {
+            self.breakdown(ui);
+            if self.results.is_empty() {
+                let area = row(ui, 42.);
+                if button(ui, area, "Find example sentences", None, Outline) {
+                    self.lookup.mode = search::Mode::Sentences;
+                    self.query = self.searched.clone();
+                    self.search(ui.ctx());
+                }
+                return;
+            }
+        }
         if self.results.is_empty() {
             let r = row(ui, 150.);
             panel(ui, r);

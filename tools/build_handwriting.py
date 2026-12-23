@@ -1,5 +1,5 @@
 """Convert KanjiVG (Ulrich Apel, CC BY-SA 3.0, https://kanjivg.tagaini.net/)
-to compact polylines. See assets/SOURCES.md for the source release.
+to recognition polylines and preview curves. See assets/SOURCES.md for the source release.
 """
 import gzip
 import json
@@ -32,6 +32,7 @@ def stroke(path):
 
     start = control = pair()
     points = [start]
+    curve = [start]
     while tokens:
         if tokens[0].isalpha():
             command = tokens.pop(0)
@@ -40,19 +41,28 @@ def stroke(path):
         first = 2*start-control if command.lower() == "s" else offset+pair()
         control, end = offset+pair(), offset+pair()
         flatten(start, first, control, end, points)
+        curve.extend((first, control, end))
         start = end
-    return [[round(p.real), round(p.imag)] for p in points]
+    # Keep the recognizer's grid unchanged. Playback needs the original
+    # control points, stored in hundredths of a KanjiVG unit.
+    return ([[round(p.real), round(p.imag)] for p in points],
+            [[round(p.real * 100), round(p.imag * 100)] for p in curve])
 
 
 characters = {}
+curves = {}
 with gzip.open(root / "target/kanjivg-20260714.xml.gz") as source:
     for _, item in ET.iterparse(source):
         if item.tag == "kanji":
             code = int(item.get("id").split("_")[1], 16)
             if 0x3005 <= code <= 0x9fff or code > 0xffff:
-                characters[chr(code)] = [stroke(p.get("d")) for p in item.iter("path")]
+                paths = [stroke(p.get("d")) for p in item.iter("path")]
+                characters[chr(code)], curves[chr(code)] = zip(*paths)
             item.clear()
 
-payload = json.dumps(characters, ensure_ascii=False, separators=(",", ":")).encode()
-(root / "assets/handwriting.json.gz").write_bytes(gzip.compress(payload, mtime=0))
+for name, data in [("handwriting", characters), ("stroke-curves", curves)]:
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    output = root / f"assets/{name}.json.gz"
+    if not output.exists() or gzip.decompress(output.read_bytes()) != payload:
+        output.write_bytes(gzip.compress(payload, mtime=0))
 print(f"{len(characters)} characters")

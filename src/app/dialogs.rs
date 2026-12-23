@@ -188,6 +188,9 @@ impl App {
         if let Dialog::Handwriting(pad) = d {
             return Some(self.handwriting_dialog(ctx, pad, progress));
         }
+        if let Dialog::Strokes(preview) = d {
+            return Some(self.stroke_dialog(ctx, preview, progress));
+        }
         if matches!(d, Dialog::Conjugations) {
             return self.conjugation_dialog(ctx, progress);
         }
@@ -206,6 +209,7 @@ impl App {
             Dialog::About => "About Kotoba",
             Dialog::History => "Search history",
             Dialog::Conjugations
+            | Dialog::Strokes(_)
             | Dialog::Sentences
             | Dialog::Handwriting(_)
             | Dialog::Charts(_) => unreachable!(),
@@ -239,6 +243,7 @@ impl App {
         let max_height = (ctx.content_rect().height() - 255.).clamp(150., 360.);
         match d {
             Dialog::Conjugations
+            | Dialog::Strokes(_)
             | Dialog::Sentences
             | Dialog::Handwriting(_)
             | Dialog::Charts(_) => unreachable!(),
@@ -252,7 +257,7 @@ impl App {
                         );
                         description(
                             ui,
-                            "Search with Ctrl+K. Submitted searches go to Jisho.org. View more sentences searches Tatoeba.org. Recent searches, lists and FSRS learning progress stay on this device.",
+                            "Search with Ctrl+K. Word searches go to Jisho.org. Kanji and sentence searches run locally. Search Tatoeba and View more sentences send the query to Tatoeba.org. History, lists and FSRS progress stay on this device.",
                         );
                         description(
                             ui,
@@ -265,7 +270,7 @@ impl App {
                         );
                         description(
                             ui,
-                            "Handwriting templates adapted from KanjiVG © Ulrich Apel, CC BY-SA 3.0. kanjivg.tagaini.net",
+                            "Handwriting and stroke order adapted from KanjiVG © Ulrich Apel, CC BY-SA 3.0. kanjivg.tagaini.net",
                         );
                         description(
                             ui,
@@ -297,6 +302,7 @@ impl App {
                             if response.clicked() {
                                 self.trail.clear();
                                 self.page = Page::Dictionary;
+                                self.lookup = Default::default();
                                 self.query = query.clone();
                                 self.searched = query.clone();
                                 self.results = words.clone();
