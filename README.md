@@ -44,7 +44,9 @@ Recognition runs on your device without `reference.bin`. Every installation incl
 
 **Settings → Handwriting** controls personalization. By default, Kotoba remembers the matches you keep when you choose **Use text** or **Search**. Removing a character before accepting the draft or cancelling the dialog discards that feedback. Similar shapes can bring your preferred matches higher in the list on later searches.
 
-Kotoba stores up to 512 character choices and compact shape signatures in your local `library.json`. People using the same library share those preferences. Separate Windows accounts normally have separate libraries. The shared model never changes. Turn off **Personalize handwriting matches** to pause learning and ignore saved preferences, or choose **Reset handwriting** to erase them. Kotoba never saves the original pen strokes or sends the handwriting data to a service. Submitted search text goes to Jisho as usual.
+Kotoba stores up to 512 character choices and compact shape signatures in your local `library.json`. People using the same library share those preferences. Separate Windows accounts normally have separate libraries. Your choices leave the shared model unchanged. Kotoba relearns preferred matches when you upgrade from the original 16-epoch model. The updates for joined 光 and modern handwriting preserve preferences learned with the 26-epoch model. Your personalization and stabilizer settings carry over.
+
+Turn off **Personalize handwriting matches** to pause learning and ignore saved preferences, or choose **Reset handwriting** to erase them. Kotoba never saves the original pen strokes or sends the handwriting data to a service. Submitted search text goes to Jisho as usual.
 
 ## Learning with Dashboard
 

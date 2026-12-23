@@ -19,20 +19,26 @@ pub(super) struct Charts {
 }
 
 impl App {
-    pub(super) fn charts_dialog(&mut self, ctx: &Context, mut charts: Charts) {
+    pub(super) fn charts_dialog(
+        &mut self,
+        ctx: &Context,
+        mut charts: Charts,
+        progress: f32,
+    ) -> egui::LayerId {
         let id = Id::unique("character charts");
-        let modal = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(self.library.animations))
-            .frame(Frame::new().fill(WHITE).inner_margin(22).corner_radius(16))
-            .show(ctx, |ui| charts.show(ui, self.library.show_romaji));
+        let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
+        let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
+            charts.show(ui, self.library.show_romaji)
+        });
         if modal.should_close() {
-            return;
+            return modal.response.layer_id;
         }
         match modal.inner {
             Action::Cancel => {}
             Action::Stay => self.dialog = Some(Dialog::Charts(charts)),
             Action::Insert | Action::Search => self.accept_draft(ctx, charts.draft, modal.inner),
         }
+        modal.response.layer_id
     }
 }
 

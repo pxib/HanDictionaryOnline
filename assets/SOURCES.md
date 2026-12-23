@@ -16,11 +16,44 @@ To rebuild, download [kanjivg-20260714.xml.gz](https://github.com/KanjiVG/kanjiv
 
 ### Shared neural model
 
-The embedded `ink-model.bin` and test-only `ink-validation.bin` are provided under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The model combines rendered KanjiVG strokes with [tomoe_data by Hiroyuki Komatsu](https://github.com/hiroyuki-komatsu/tomoe_data/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) and the [KMNIST datasets](https://github.com/rois-codh/kmnist) created by CODH, adapted from the [Kuzushiji Dataset](https://doi.org/10.20676/00000341) created by NIJL and others (CC BY-SA 4.0). The historical validation images and the cursive pen-path tests are resized or traced adaptations of Kuzushiji-Kanji and Kuzushiji-49 samples.
+The embedded `ink-model.bin` and test-only `ink-validation.bin` are provided under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The model combines rendered KanjiVG strokes with [tomoe_data by Hiroyuki Komatsu](https://github.com/hiroyuki-komatsu/tomoe_data/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) and the [KMNIST datasets](https://github.com/rois-codh/kmnist) created by CODH, adapted from the [Kuzushiji Dataset](https://doi.org/10.20676/00000341) created by NIJL and others (CC BY-SA 4.0). The historical validation images and the historical pen-path tests are resized or traced adaptations of Kuzushiji-Kanji and Kuzushiji-49 samples.
 
-The three convolutional layers and two dense layers classify a 24 × 24 grayscale image. The training script varies pen width, slant, spacing, point density, stroke order and joins. It includes 3,149 modern labels and 989 historical labels with at least 25 examples each, for 3,211 distinct labels. The geometric matcher covers additional characters. Kotoba uses two-character headwords from the Kanjium data below for context.
+The three convolutional layers and two dense layers classify a 24 × 24 grayscale image. Training uses 3,149 modern labels and 989 historical labels with at least 25 examples each, for 3,211 distinct labels. Each modern label has 18 original training variations and 12 additional drawings with tilted axes, uneven stroke placement, full-width joins and rounded endpoints. The geometric matcher covers additional characters. When its best match falls outside the network's vocabulary, Kotoba gives that match extra weight based on the gap to the next template. Kotoba uses two-character headwords from the Kanjium data below for context.
 
-The bundled model trained for 16 epochs on 146,351 examples. On 11,266 held-out historical images, the neural network alone ranked the correct label first 89.55% of the time and in the first eight 98.33% of the time. The corresponding figures on 6,298 simulated drawings were 97.78% and 99.97%. The split holds out images, not writers or source books. Simulated examples use new variations on the same templates. These scores do not measure live mouse, touch or pen performance or the combined candidate ranking.
+The base model trained for 26 epochs on 184,139 examples. A separate output learned a joined form of 光 from 1,200 synthetic drawings with a loop across the top and a return stroke through the legs. The existing weights remain fixed. Kotoba keeps the higher of the two scores for 光 and counts it once. When the network is confident and even the closest stroke template fits poorly, Kotoba reduces the weight of the stroke matcher.
+
+On 500 additional variations from the same generator, the neural model ranked 光 first in 85 cases before this extra training and all 500 afterwards. The separate Rust test `cursive_light` checks an approximation of a reported drawing with three stroke groupings at all three stabilizer levels.
+
+### Modern handwriting
+
+The additional classifier uses the **ETL9 Character Database**. Credit goes to the Electrotechnical Laboratory, Japanese Technical Committee for Optical Character Recognition, ETL Character Database, 1973–1984. AIST retains copyright in the [database](https://etlcdb.db.aist.go.jp/?lang=en). See the [terms of use](https://etlcdb.db.aist.go.jp/download2/). The application contains learned weights. Keep all ETL images, including local test records, out of distributed builds and public repositories.
+
+ETL9B covers 2,965 kanji and 71 hiragana. Each character contributes 160 training images, 20 validation images and 20 test images. Sheets 1–3,200 are used for training, 3,201–3,600 for validation and 3,601–4,000 for testing. The metadata identifies sheets and does not establish unique writer identities.
+
+The second classifier trained for six passes on 485,760 ETL9B images alongside the 184,139 original examples. A small network estimates how closely the input resembles the new training set. It gives the second classifier between 25% and 100% of the vote. Both classifiers use the same frozen features, preserving personalization signatures.
+
+These results compare the 26-epoch base model including joined 光 with the adapted model. They measure neural predictions on the same images before and after training.
+
+| Validation set | Previous top 1 | New top 1 | Previous top 8 | New top 8 |
+| --- | ---: | ---: | ---: | ---: |
+| 60,720 ETL9B test images | 73.70% | 91.62% | 93.77% | 99.03% |
+| 59,300 kanji within that test set | 73.90% | 91.74% | 93.83% | 99.06% |
+| 11,266 historical images | 90.37% | 90.24% | 98.37% | 98.30% |
+| 6,298 simulated drawings | 98.92% | 98.89% | 100% | 100% |
+
+The historical split holds out individual images. Writers and source books can overlap between training and validation. The simulated drawings use new variations on the same templates. Neither set measures live mouse, touch or pen performance.
+
+Run `cargo test --release --locked simulated_pen_paths -- --ignored --nocapture` to check the combined ranking. This test perturbs one drawing per template with slant, jitter, shifts and stroke joins. It uses the native rasterizer without context or personal preferences. The ranking change was developed using this check, so the results describe these simulated paths and may differ for new writers.
+
+| Character coverage | Previous first choices | New first choices |
+| --- | ---: | ---: |
+| Stroke templates only | 2,703 / 3,398 | 2,688 / 3,398 |
+| Both matchers | 3,121 / 3,210 | 3,132 / 3,210 |
+| All templates | 5,824 / 6,608 | 5,820 / 6,608 |
+
+The intended character appeared in the first 16 suggestions for 6,601 simulated paths, up from 6,600. ETL9B consists of scanned images, so it cannot measure stroke order, pen lifts or the combined ranking on live input.
+
+### Rebuilding the handwriting models
 
 To reproduce the training run, place the following files in `target/ink-training` with their original filenames.
 
@@ -28,7 +61,11 @@ To reproduce the training run, place the following files in `target/ink-training
 - [kkanji.tar](https://codh.rois.ac.jp/kmnist/dataset/kkanji/kkanji.tar)
 - [k49-train-imgs.npz](https://codh.rois.ac.jp/kmnist/dataset/k49/k49-train-imgs.npz), [k49-train-labels.npz](https://codh.rois.ac.jp/kmnist/dataset/k49/k49-train-labels.npz) and [k49_classmap.csv](https://codh.rois.ac.jp/kmnist/dataset/k49/k49_classmap.csv)
 
-Run `py -3 tools/train_handwriting.py` with the existing stroke templates. Run again with `--fixtures` to regenerate the 60 test images without training. The bundled model used Python 3.14, PyTorch 2.14.0 CPU, NumPy 2.5.2 and Pillow 12.3.0. Training uses a fixed seed, though numerical results can vary by platform. When replacing the network, change the profile key `ink_v1` in `src/handwriting.rs` so saved activation signatures from the old network are ignored. Building or running Kotoba with the included model does not require Python or any training data downloads.
+The bundled model used Python 3.14, PyTorch 2.14.0 CPU, NumPy 2.5.2 and Pillow 12.3.0. Training uses fixed seeds, though numerical results can vary by platform. Building or running Kotoba with the included weights requires no Python or training data.
+
+1. The bundled model already contains the original classifier. To rebuild that classifier from scratch, run `py -3 tools/train_handwriting.py`. This replaces `assets/ink-model.bin` with the base model. The `--fixtures` option regenerates only the 60 historical test images. Change the profile key `ink_v2` in `src/handwriting.rs` if the hidden features change.
+2. To train the additional classifier, supply the ETL9B TSV/PNG repack (`ichisadashioko/etlcdb` v0.0.5, `repacked_etl9b.tar.gz`) in `target/ink-training`. The script checks the archive hash and skips the final 3,036 records where sheet numbering restarts. Run `py -3 tools/train_styles.py` to train a candidate in `target/ink-training/ink-etl9b.bin`. This step also works directly with the bundled model.
+3. To install the candidate, copy it to `assets/ink-model.bin`, then run `cargo test --release --locked`. Run `cargo test --release --locked held_out_etl9b -- --ignored --nocapture` to evaluate the embedded model on the local test split generated in step 2.
 
 ## Pitch accents
 

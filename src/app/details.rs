@@ -63,49 +63,29 @@ impl App {
             self.save();
         }
     }
-    pub(super) fn conjugation_dialog(&mut self, ctx: &Context) {
-        let Some(state) = self.trail.last_mut() else {
-            return;
-        };
+    pub(super) fn conjugation_dialog(
+        &mut self,
+        ctx: &Context,
+        progress: f32,
+    ) -> Option<egui::LayerId> {
+        let state = self.trail.last_mut()?;
         let max_size = (ctx.content_rect().size() - vec2(92., 92.)).max(vec2(220., 200.));
         let min_size = vec2(360., 310.).min(max_size);
         let id = Id::unique(("conjugations", state.id));
-        let progress = entrance(
-            ctx,
-            "conjugation entrance",
-            std::mem::take(&mut self.opening_conjugations),
-            0.18,
-        );
-        let scale = 0.98 + 0.02 * progress;
-        let transform = egui::emath::TSTransform::new(
-            ctx.content_rect().center().to_vec2() * (1. - scale),
-            scale,
-        );
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
-        let modal = egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).fade_in(false))
-            .backdrop_color(Color32::from_black_alpha((100. * progress) as u8))
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(0.3 + 0.7 * progress);
-                ui.with_visual_transform(transform, |ui| {
-                    frame
-                        .show(ui, |ui| {
-                            egui::Resize::default()
-                                .id(Id::unique(("conjugation dialog size", state.id)))
-                                .default_size(vec2(640., 590.).min(max_size))
-                                .min_size(min_size)
-                                .max_size(max_size)
-                                .with_stroke(false)
-                                .show(ui, |ui| conjugation_dialog_body(ui, state))
-                        })
-                        .inner
-                })
-                .inner
-            });
+        let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
+            egui::Resize::default()
+                .id(Id::unique(("conjugation dialog size", state.id)))
+                .default_size(vec2(640., 590.).min(max_size))
+                .min_size(min_size)
+                .max_size(max_size)
+                .with_stroke(false)
+                .show(ui, |ui| conjugation_dialog_body(ui, state))
+        });
         if !modal.inner && !modal.should_close() {
             self.dialog = Some(Dialog::Conjugations);
         }
+        Some(modal.response.layer_id)
     }
 
     pub(super) fn show_word(&mut self, word: Word) {
@@ -133,10 +113,12 @@ impl App {
         });
     }
 
-    pub(super) fn sentences_dialog(&mut self, ctx: &Context) {
-        let Some(mut state) = self.trail.pop() else {
-            return;
-        };
+    pub(super) fn sentences_dialog(
+        &mut self,
+        ctx: &Context,
+        progress: f32,
+    ) -> Option<egui::LayerId> {
+        let mut state = self.trail.pop()?;
         if let Some(pending) = &state.sentence_pending {
             match pending.try_recv() {
                 Ok(Ok(page)) => {
@@ -166,21 +148,33 @@ impl App {
         let mut next = None;
         let id = Id::unique(("sentences", state.id));
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
-        let modal = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(self.library.animations))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 92.).clamp(220., 640.));
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                let head = row(ui, 37.);
-                fit(ui, rect(head.min, head.width() - 48., 37.),
-                    &format!("Example sentences · {}", state.details.word.term), bold(23.), INK);
-                let close = button(ui, rect(head.right_top() - vec2(36., 0.), 36., 36.),
-                    "", Some(Icon::Close), Plain);
-                ui.add_space(8.);
-                para(ui, "Japanese with English translations · Tatoeba", font(15.), MUTED);
-                ui.add_space(12.);
-                ScrollArea::vertical()
+        let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
+            ui.set_width((ctx.content_rect().width() - 92.).clamp(220., 640.));
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            let head = row(ui, 37.);
+            fit(
+                ui,
+                rect(head.min, head.width() - 48., 37.),
+                &format!("Example sentences · {}", state.details.word.term),
+                bold(23.),
+                INK,
+            );
+            let close = button(
+                ui,
+                rect(head.right_top() - vec2(36., 0.), 36., 36.),
+                "",
+                Some(Icon::Close),
+                Plain,
+            );
+            ui.add_space(8.);
+            para(
+                ui,
+                "Japanese with English translations · Tatoeba",
+                font(15.),
+                MUTED,
+            );
+            ui.add_space(12.);
+            ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .max_height((ctx.content_rect().height() - 215.).clamp(100., 480.))
                     .show(ui, |ui| {
@@ -225,8 +219,8 @@ impl App {
                             }
                         }
                     });
-                close
-            });
+            close
+        });
         self.trail.push(state);
         if let Some(word) = next {
             self.show_word(word);
@@ -234,6 +228,7 @@ impl App {
         } else if !modal.inner && !modal.should_close() {
             self.dialog = Some(Dialog::Sentences);
         }
+        Some(modal.response.layer_id)
     }
     pub(super) fn word_navigation(&mut self, ui: &mut Ui, margin: f32) -> bool {
         let state = self.trail.pop().expect("word page");

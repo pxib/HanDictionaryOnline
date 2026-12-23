@@ -61,7 +61,6 @@ pub struct App {
     page: Page,
     last_view: Option<Id>,
     new_results: bool,
-    opening_conjugations: bool,
     art: Option<TextureHandle>,
     feature: usize,
     query: String,
@@ -72,6 +71,9 @@ pub struct App {
     other_results_open: bool,
     source: String,
     dialog: Option<Dialog>,
+    dialog_opened_at: Option<f64>,
+    dialog_layer: Option<egui::LayerId>,
+    dialog_fade: Option<dialogs::DialogFade>,
     fields: [String; 3],
     quiz: Option<Quiz>,
     skill: Skill,
@@ -101,7 +103,6 @@ impl App {
             library,
             last_view: None,
             new_results: false,
-            opening_conjugations: false,
             path,
             read_error: error.is_some(),
             error,
@@ -117,6 +118,9 @@ impl App {
             other_results_open: false,
             source: String::new(),
             dialog: None,
+            dialog_opened_at: None,
+            dialog_layer: None,
+            dialog_fade: None,
             fields: Default::default(),
             quiz: None,
             skill: Skill::default(),
@@ -187,7 +191,7 @@ impl App {
         self.filter.clear();
     }
     fn open(&mut self, d: Dialog) {
-        self.opening_conjugations = matches!(d, Dialog::Conjugations);
+        self.dialog_opened_at = None;
         self.fields = Default::default();
         if let Dialog::Name(Some(i), _) = d {
             self.fields[0] = self.library.lists[i].name.clone();
@@ -383,9 +387,7 @@ impl App {
                 }
                 ui.add_space(30.);
             });
-        if let Some(d) = self.dialog.take() {
-            self.modal(&ctx, d);
-        }
+        self.show_dialogs(&ctx);
         if let Some((msg, until)) = &self.toast {
             let delay = until.saturating_duration_since(Instant::now());
             if delay.is_zero() {

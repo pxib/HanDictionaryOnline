@@ -60,6 +60,101 @@ fn visible_text(output: &egui::FullOutput, label: &str) -> Option<Rect> {
     })
 }
 
+#[test]
+fn dialogs_scale_and_fade_over_half_a_second() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let escape = || Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut time = 0.;
+    let mut draw = |app: &mut App, events| {
+        time += 0.05;
+        let mut output = ctx.run_ui(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(rect(Pos2::ZERO, 1180., 780.)),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    app.open(Dialog::About);
+    draw(&mut app, vec![]);
+    let layer = app.dialog_layer.unwrap();
+    assert!((ctx.layer_transform_to_global(layer).unwrap().scaling - 1.1).abs() < 0.001);
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    assert!((ctx.layer_transform_to_global(layer).unwrap().scaling - 1.025).abs() < 0.001);
+    for _ in 0..6 {
+        draw(&mut app, vec![]);
+    }
+    assert!(ctx.layer_transform_to_global(layer).is_none());
+    let closed = draw(&mut app, vec![escape()]);
+    let full_width = visible_text(&closed, "About Kotoba").unwrap().width();
+    assert!(app.dialog.is_none());
+    let faded = draw(&mut app, vec![]);
+    assert!(visible_text(&faded, "About Kotoba").is_some());
+    assert!(app.dialog_fade.is_some());
+    assert!(ctx.memory(|memory| memory.top_modal_layer().is_none()));
+    for _ in 0..3 {
+        draw(&mut app, vec![]);
+    }
+    let halfway = draw(&mut app, vec![]);
+    let faded_width = visible_text(&halfway, "About Kotoba").unwrap().width();
+    assert!((faded_width / full_width - 0.925).abs() < 0.01);
+    assert!(halfway.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Rect(r)
+            if r.fill == Color32::from_black_alpha(25)
+                && (r.rect.width() - 1180.).abs() < 0.1
+                && (r.rect.height() - 780.).abs() < 0.1)
+    }));
+    for _ in 0..6 {
+        draw(&mut app, vec![]);
+    }
+    assert!(app.dialog_fade.is_none());
+    assert!(visible_text(&draw(&mut app, vec![]), "About Kotoba").is_none());
+
+    app.library.animations = false;
+    app.open(Dialog::About);
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![escape()]);
+    assert!(app.dialog.is_none());
+    assert!(app.dialog_fade.is_none());
+    assert!(visible_text(&draw(&mut app, vec![]), "About Kotoba").is_none());
+
+    app.library.animations = true;
+    app.open(Dialog::About);
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let pos = pos2(5., 5.);
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(app.dialog.is_none());
+}
+
 fn draw_stroke(ctx: &Context, app: &mut App, points: &[(f32, f32)]) {
     let r = ctx.read_response(Id::unique("ink canvas")).unwrap().rect;
     let at = |(x, y)| r.min + vec2(x, y) * r.width();
@@ -304,6 +399,10 @@ fn conjugations_open_search_and_close() {
     assert!(visible_text(&output, "食べます").is_some());
     assert!(visible_text(&output, "tabemasu").is_some());
     output.textures_delta.clear();
+    // Let the dialog finish scaling before testing its unscaled resize coordinates.
+    for _ in 0..30 {
+        frame(&ctx, &mut app, 1180, 780, vec![]);
+    }
     let resize_id =
         Id::unique(("conjugation dialog size", app.trail[0].id)).with("__resize_corner");
     let corner = ctx.read_response(resize_id).unwrap().rect.center();

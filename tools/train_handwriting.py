@@ -1,6 +1,6 @@
 """Build the shared raster classifier. Input files and credits in assets/SOURCES.md.
 
-Only public examples are read here. No access to the user's profile is needed.
+Uses public datasets and synthetic pen paths. No user profile is needed.
 """
 from collections import defaultdict
 from pathlib import Path
@@ -24,6 +24,7 @@ from torch.nn import functional as F
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "target/ink-training"
 OUT = ROOT / "assets/ink-model.bin"
+EPOCHS = 26
 
 
 def modern():
@@ -47,7 +48,7 @@ def modern():
     return examples
 
 
-def render(strokes, variant):
+def render(strokes, variant, *, freehand=False):
     # Large working canvas for antialiasing. Vary stroke placement, curvature,
     # sampling density, order and how often the writer keeps the pen down.
     points = [p for line in strokes for p in line]
@@ -62,16 +63,29 @@ def render(strokes, variant):
     canvas = Image.new("L", (96, 96))
     pen = ImageDraw.Draw(canvas)
     width = random.choice([4, 5, 6, 7])
+    if freehand:
+        # Simulate a tilted writing axis and uneven component spacing.
+        slant, slope = random.gauss(0, .10), random.gauss(0, .06)
+        width = random.choice([4, 5, 5, 6])
     last = None
     for line in lines:
         dx, dy = random.gauss(0, 1.6), random.gauss(0, 1.6)
         path = [(round(48 + (x-cx)*sx + dx + random.gauss(0, .65)),
                  round(48 + (y-cy)*sy + dy + random.gauss(0, .65))) for x, y in line]
+        if freehand:
+            shift_x, shift_y = random.gauss(0, 2), random.gauss(0, 2)
+            path = [(round(x + shift_x + slant*(y-48)),
+                     round(y + shift_y + slope*(x-48))) for x, y in path]
         if variant % 3 == 1 and len(path) > 4:
             path = path[:-1:2] + path[-1:]
         if last and random.random() < (variant % 5) * .14:
-            pen.line([last, path[0]], fill=255, width=width-1)
+            pen.line([last, path[0]], fill=255, width=width if freehand else width-1)
         pen.line(path, fill=255, width=width, joint="curve")
+        if freehand:
+            # The native rasterizer stamps the pen even for a tap.
+            r = (width - 1) / 2
+            for x, y in (path[0], path[-1]):
+                pen.ellipse((x-r, y-r, x+r, y+r), fill=255)
         last = path[-1]
     return np.array(canvas.resize((24, 24), Image.Resampling.BOX))
 
@@ -112,6 +126,13 @@ def dataset():
             for j in range(20):
                 sample = render(sources[j % len(sources)], j)
                 (train if j < 18 else simulated).append((sample, i))
+    # Draw the extra training examples after the original split so the
+    # historical shuffle and both validation sets stay identical across runs.
+    for i, ch in enumerate(chars):
+        if ch in regular:
+            sources = regular[ch]
+            for j in range(12):
+                train.append((render(sources[j % len(sources)], j, freehand=True), i))
     print("regular, historical, total labels:", len(regular), len(cursive), len(chars))
     print("train, historical validation, simulated validation:", len(train), len(held_out), len(simulated))
     def tensors(rows):
@@ -129,14 +150,80 @@ def classifier(count):
                          nn.BatchNorm1d(256), nn.ReLU(), nn.Dropout(.15), nn.Linear(256, count))
 
 
+def looped_light(count, seed):
+    """Generate joined 光 with an upper loop, retraced bar and swept legs."""
+    random.seed(seed)
+    images = []
+    for _ in range(count):
+        mid = random.randint(40, 57)
+        left = random.randint(8, 26)
+        right = random.randint(69, 89)
+        heel = random.randint(50, 69)
+        bar = random.randint(37, 55)
+        strokes = [
+            [(mid, 4), (mid+3, bar-9), (mid, bar-6), (left, bar-16)],
+            [(left, bar-16), (left+7, bar-23), (mid, bar-28),
+             (right, bar-28), (right-3, bar-19), (right-13, bar-10), (mid, bar)],
+            [(mid, bar), (3, bar+9), (mid-3, bar)],
+            [(mid-3, bar), (14, 85), (7, 97), (16, 94),
+             (heel-8, bar+18), (heel, bar+15)],
+            [(heel, bar+15), (heel+12, 86), (84, 92), (98, 93)],
+        ]
+        images.append(render(strokes, 5, freehand=True))
+    return torch.from_numpy(np.stack(images)).float()[:, None] / 255
+
+
+def train_variant(model, chars, training, ch, drawings):
+    # Freeze all existing features and scores. Learn one more output for a
+    # distinct writing style so the standard form keeps its original score.
+    model.eval()
+    index = chars.index(ch)
+
+    @torch.no_grad()
+    def features(images, rank):
+        hidden, limits = [], []
+        for batch in images.split(512):
+            h = model[:-1](batch)
+            logits = model[-1](h)
+            logits[:, index] = -torch.inf
+            hidden.append(h)
+            limits.append(logits.topk(rank).values[:, -1])
+        return torch.cat(hidden), torch.cat(limits)
+
+    background, cutoff = features(training, 16)
+    positive, best = features(drawings, 1)
+    weight = torch.zeros(positive.size(1), requires_grad=True)
+    opt = torch.optim.LBFGS([weight], max_iter=80, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        # Squared hinge loss. Clear the best competitor on the new style,
+        # and stay below the candidate list on the original training set.
+        misses = (best + 14 - positive @ weight).relu()
+        false_hits = (background @ weight - (cutoff - 5)).relu()
+        loss = misses.square().sum() + false_hits.square().sum() + 10 * weight.square().sum()
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return index, weight.detach()
+
+
 @torch.no_grad()
-def export(model, chars):
+def export(model, chars, variant):
+    # Repeated labels are adjacent. Native inference takes their maximum.
+    index, extra = variant
+    at = index + 1
+    chars = chars[:at] + [chars[index]] + chars[at:]
     # Fuse normalization and put output channels together for native CPU inference.
     data = bytearray(b"KINK1" + struct.pack("<I", len(chars)))
     data.extend("".join(chars).encode("utf-32le"))
     for i in (0, 4, 8, 13, 17):
         layer = model[i]
         weight, bias = layer.weight, layer.bias
+        if i == 17:
+            weight = torch.cat((weight[:at], extra[None], weight[at:]))
+            bias = torch.cat((bias[:at], bias.new_zeros(1), bias[at:]))
         if bias is None:
             bn = model[i+1]
             scale = bn.weight / (bn.running_var + bn.eps).sqrt()
@@ -155,9 +242,16 @@ def export(model, chars):
 
 
 @torch.no_grad()
-def evaluate(model, samples):
+def evaluate(model, samples, variant=None):
     x, y = samples
-    ranks = torch.cat([model(batch).topk(8).indices for batch in x.split(512)])
+    def predict(batch):
+        h = model[:-1](batch)
+        logits = model[-1](h)
+        if variant is not None:
+            index, weight = variant
+            logits[:, index] = torch.maximum(logits[:, index], h @ weight)
+        return logits.topk(8).indices
+    ranks = torch.cat([predict(batch) for batch in x.split(512)])
     correct = ranks == y[:, None]
     return [round(100*correct[:, :k].any(1).float().mean().item(), 2) for k in (1, 8)]
 
@@ -180,8 +274,8 @@ def main():
         return
     model = classifier(len(chars)).to(memory_format=torch.channels_last)
     opt = torch.optim.AdamW(model.parameters(), lr=.003)
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, 16, eta_min=.00015)
-    for epoch in range(16):
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, EPOCHS, eta_min=.00015)
+    for epoch in range(EPOCHS):
         start = time.time()
         model.train()
         for idx in torch.randperm(len(x)).split(256):
@@ -199,7 +293,12 @@ def main():
         model.eval()
         print(epoch+1, "seconds", round(time.time()-start, 2),
               "historical top 1/8", evaluate(model, real), "simulated", evaluate(model, simulated))
-        export(model, chars)
+    variant = train_variant(model, chars, x, "光", looped_light(1200, seed=44))
+    check = looped_light(500, seed=77), torch.full((500,), chars.index("光"))
+    print("looped 光 before/after", evaluate(model, check), evaluate(model, check, variant))
+    print("with variant: historical", evaluate(model, real, variant),
+          "simulated", evaluate(model, simulated, variant))
+    export(model, chars, variant)
 
 
 if __name__ == "__main__":

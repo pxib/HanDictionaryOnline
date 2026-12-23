@@ -1,4 +1,82 @@
 use super::*;
+use egui::{
+    LayerId, ModalResponse, Sense,
+    emath::{TSTransform, easing::cubic_out},
+    layers::{PaintList, ShapeIdx},
+};
+
+const DIALOG_ANIMATION_SECONDS: f32 = 0.50;
+const DIALOG_OPEN_SCALE: f32 = 1.3;
+const DIALOG_CLOSE_SCALE: f32 = 0.85;
+
+fn animation_progress(elapsed: f64) -> f32 {
+    cubic_out((elapsed as f32 / DIALOG_ANIMATION_SECONDS).clamp(0., 1.))
+}
+
+fn dialog_scale(progress: f32) -> f32 {
+    1. + (DIALOG_OPEN_SCALE - 1.) * (1. - progress)
+}
+
+fn centered_scale(center: Pos2, scale: f32) -> TSTransform {
+    TSTransform::new(center.to_vec2() * (1. - scale), scale)
+}
+
+pub(super) struct DialogFade {
+    layer: LayerId,
+    shapes: PaintList,
+    start: f64,
+    scale: f32,
+    center: Pos2,
+}
+
+pub(super) fn animated_modal<T>(
+    ctx: &Context,
+    id: Id,
+    frame: Frame,
+    progress: f32,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> ModalResponse<T> {
+    let area = Modal::default_area(id).fade_in(false);
+    let layer = area.layer();
+    let screen = ctx.content_rect();
+    let transform = centered_scale(screen.center(), dialog_scale(progress));
+    ctx.set_transform_layer(layer, transform);
+    let is_top_modal = ctx.memory_mut(|memory| {
+        memory.set_modal_layer(layer);
+        memory.top_modal_layer() == Some(layer)
+    });
+    let any_popup_open = egui::Popup::is_any_open(ctx);
+    let modal = area.show(ctx, |ui| {
+        // The dialog's coordinates scale with its input regions. Keep the backdrop
+        // covering the whole screen by mapping it back into those coordinates.
+        let backdrop_rect = transform.inverse().mul_rect(screen);
+        ui.set_clip_rect(backdrop_rect);
+        let sense = Sense::CLICK | Sense::DRAG;
+        let mut backdrop = ui.new_child(UiBuilder::new().sense(sense).max_rect(backdrop_rect));
+        backdrop.set_min_size(backdrop_rect.size());
+        let backdrop_response = backdrop.response();
+        // Paint the backdrop first so the closing animation can keep it at full size.
+        ui.painter().rect_filled(
+            backdrop_rect,
+            0,
+            Color32::from_black_alpha((100. * progress).round() as u8),
+        );
+        ui.multiply_opacity(progress);
+        let inner = ui
+            .scope_builder(UiBuilder::new().sense(sense), |ui| {
+                frame.show(ui, content).inner
+            })
+            .inner;
+        (inner, backdrop_response)
+    });
+    ModalResponse {
+        response: modal.response,
+        backdrop_response: modal.inner.1,
+        inner: modal.inner.0,
+        is_top_modal,
+        any_popup_open,
+    }
+}
 
 fn description(ui: &mut Ui, s: &str) {
     let g = ui
@@ -20,22 +98,101 @@ fn action(ui: &mut Ui, label: &str, enabled: bool) -> bool {
 }
 
 impl App {
-    pub(super) fn modal(&mut self, ctx: &Context, d: Dialog) {
-        if let Dialog::Charts(charts) = d {
-            self.charts_dialog(ctx, charts);
+    pub(super) fn show_dialogs(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        if let Some(d) = self.dialog.take() {
+            self.dialog_fade = None;
+            let started = *self.dialog_opened_at.get_or_insert(now);
+            let progress = if self.library.animations {
+                animation_progress(now - started)
+            } else {
+                1.
+            };
+            let layer = self.modal(ctx, d, progress);
+            if let Some(previous) = self
+                .dialog_layer
+                .filter(|previous| Some(*previous) != layer)
+            {
+                ctx.set_transform_layer(previous, TSTransform::IDENTITY);
+            }
+            self.dialog_layer = layer;
+            if progress < 1. {
+                ctx.request_repaint();
+            }
+            if self.library.animations
+                && self.dialog.is_none()
+                && let Some(layer) = layer
+            {
+                // Preserve the final painted frame. Closing actions can remove the data
+                // used by the dialog, so its interactive body must not run again.
+                let center = ctx.content_rect().center();
+                let scale = dialog_scale(progress);
+                self.dialog_fade = ctx.graphics(|graphics| {
+                    graphics.get(layer).map(|shapes| {
+                        let mut shapes = shapes.clone();
+                        shapes.transform(centered_scale(center, scale));
+                        DialogFade {
+                            layer,
+                            shapes,
+                            start: now,
+                            scale,
+                            center,
+                        }
+                    })
+                });
+                ctx.request_repaint();
+            }
             return;
+        }
+        self.dialog_opened_at = None;
+        if let Some(layer) = self.dialog_layer.take() {
+            ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+        }
+        if let Some(fade) = &self.dialog_fade {
+            let opacity = 1. - animation_progress(now - fade.start);
+            if !self.library.animations || opacity == 0. {
+                self.dialog_fade = None;
+                return;
+            }
+            let mut shapes = fade.shapes.clone();
+            let scale = DIALOG_CLOSE_SCALE + (fade.scale - DIALOG_CLOSE_SCALE) * opacity;
+            let end = shapes.next_idx();
+            if end.0 > 0 {
+                shapes.transform_range(
+                    ShapeIdx(1),
+                    end,
+                    centered_scale(fade.center, scale / fade.scale),
+                );
+            }
+            for index in 0..shapes.next_idx().0 {
+                shapes.mutate_shape(ShapeIdx(index), |clipped| {
+                    egui::epaint::shape_transform::adjust_colors(
+                        &mut clipped.shape,
+                        move |color| {
+                            if *color != Color32::PLACEHOLDER {
+                                *color = color.gamma_multiply(opacity);
+                            }
+                        },
+                    );
+                });
+            }
+            ctx.graphics_mut(|graphics| *graphics.entry(fade.layer) = shapes);
+            ctx.request_repaint();
+        }
+    }
+
+    fn modal(&mut self, ctx: &Context, d: Dialog, progress: f32) -> Option<LayerId> {
+        if let Dialog::Charts(charts) = d {
+            return Some(self.charts_dialog(ctx, charts, progress));
         }
         if let Dialog::Handwriting(pad) = d {
-            self.handwriting_dialog(ctx, pad);
-            return;
+            return Some(self.handwriting_dialog(ctx, pad, progress));
         }
         if matches!(d, Dialog::Conjugations) {
-            self.conjugation_dialog(ctx);
-            return;
+            return self.conjugation_dialog(ctx, progress);
         }
         if matches!(d, Dialog::Sentences) {
-            self.sentences_dialog(ctx);
-            return;
+            return self.sentences_dialog(ctx, progress);
         }
         let heading = match &d {
             Dialog::Save(_) => "Add to list",
@@ -55,13 +212,13 @@ impl App {
         };
         let frame = Frame::new().fill(WHITE).inner_margin(26).corner_radius(16);
         let id = Id::unique(heading);
-        let modal = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(self.library.animations))
-            .frame(frame)
-            .show(ctx, |ui| self.dialog_body(ui, &d, heading));
+        let modal = animated_modal(ctx, id, frame, progress, |ui| {
+            self.dialog_body(ui, &d, heading)
+        });
         if !modal.inner && !modal.should_close() && self.dialog.is_none() {
             self.dialog = Some(d);
         }
+        Some(modal.response.layer_id)
     }
     fn dialog_body(&mut self, ui: &mut Ui, d: &Dialog, heading: &str) -> bool {
         let mut close = false;

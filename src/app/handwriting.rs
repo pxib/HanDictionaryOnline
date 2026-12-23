@@ -19,18 +19,23 @@ pub(super) struct Pad {
 }
 
 impl App {
-    pub(super) fn handwriting_dialog(&mut self, ctx: &Context, mut pad: Box<Pad>) {
+    pub(super) fn handwriting_dialog(
+        &mut self,
+        ctx: &Context,
+        mut pad: Box<Pad>,
+        progress: f32,
+    ) -> egui::LayerId {
         let id = Id::unique("handwriting");
         let previous = self.library.handwriting.stabilizer;
-        let modal = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(self.library.animations))
-            .frame(Frame::new().fill(WHITE).inner_margin(22).corner_radius(16))
-            .show(ctx, |ui| pad.show(ui, &mut self.library.handwriting));
+        let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
+        let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
+            pad.show(ui, &mut self.library.handwriting)
+        });
         if previous != self.library.handwriting.stabilizer {
             self.save();
         }
         if modal.should_close() {
-            return;
+            return modal.response.layer_id;
         }
         match modal.inner {
             Action::Cancel => {}
@@ -44,6 +49,7 @@ impl App {
                 self.accept_draft(ctx, pad.draft, modal.inner);
             }
         }
+        modal.response.layer_id
     }
 }
 

@@ -266,7 +266,7 @@ pub struct Example {
 pub struct Profile {
     pub disabled: bool,
     pub stabilizer: Stabilizer,
-    #[serde(rename = "ink_v1", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "ink_v2", skip_serializing_if = "Vec::is_empty")]
     examples: Vec<Example>,
 }
 
@@ -351,13 +351,27 @@ pub fn recognize(ink: &Ink) -> Recognition {
     let shape = geometric(ink);
     let (visual, signature) = neural::predict(ink);
     let mut scores = BTreeMap::new();
+    let confidence = ((visual[0].1 - visual[1].1) / 8.).clamp(0., 1.);
+    // A very cursive form can have no close stroke template. When the
+    // classifier is confident, taper the vote of a poor geometric match.
+    let shape_weight = 1. - confidence * ((shape[0].1 - 0.020) / 0.020).clamp(0., 0.4);
     // Relative ranks are comparable across the two systems. Use the gap to
     // the best fit to break ties and keep strong single-source proposals.
     for (rank, &(ch, error)) in shape.iter().enumerate() {
         let fit = 1. / (1. + 38. * (error - shape[0].1));
-        scores.insert(ch, (0.65 + 0.35 * fit) / (1. + 0.28 * rank as f32));
+        scores.insert(
+            ch,
+            shape_weight * (0.65 + 0.35 * fit) / (1. + 0.28 * rank as f32),
+        );
     }
-    let confidence = ((visual[0].1 - visual[1].1) / 8.).clamp(0., 1.);
+    // The classifier must choose a lookalike for characters outside its
+    // vocabulary. Give the best template up to one missing vote, proportional
+    // to how much worse the next fit is. A tie gets no extra weight.
+    let (best, error) = shape[0];
+    if !neural::supports(best) {
+        let gap = (shape[1].1 - error) / error.max(f32::EPSILON);
+        *scores.entry(best).or_default() += gap.min(1.);
+    }
     for (rank, &(ch, logit)) in visual.iter().enumerate() {
         let fit = 1. / (1. + 0.12 * (visual[0].1 - logit));
         *scores.entry(ch).or_default() +=
@@ -372,6 +386,52 @@ mod tests {
 
     fn candidates(ink: &Ink) -> Vec<char> {
         recognize(ink).ranked(&Profile::default(), None, None)
+    }
+
+    #[test]
+    #[ignore = "runs the full recognizer on all 6,608 templates"]
+    fn simulated_pen_paths() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        // Exercise the actual pad rasterizer and combined ranking. Perturb
+        // points before normalization, independently of the Python renderer.
+        let mut rng = StdRng::seed_from_u64(731);
+        let mut hits = [[0; 3]; 2];
+        let mut totals = [0; 2];
+        for template in TEMPLATES.iter() {
+            let mut paths = template.paths;
+            let mut ink = Ink::new();
+            let slant = rng.random_range(-0.24..0.24);
+            let slope = rng.random_range(-0.12..0.12);
+            for mut stroke in read_paths(&mut paths, template.strokes) {
+                let dx = rng.random_range(-5.0..5.0);
+                let dy = rng.random_range(-5.0..5.0);
+                for p in &mut stroke {
+                    *p = pos2(
+                        p.x + slant * p.y + dx + rng.random_range(-1.5..1.5),
+                        p.y + slope * p.x + dy + rng.random_range(-1.5..1.5),
+                    );
+                }
+                if let Some(last) = ink.last_mut()
+                    && rng.random_bool(0.45)
+                {
+                    last.extend(stroke);
+                } else {
+                    ink.push(stroke);
+                }
+            }
+            let results = candidates(&ink);
+            let group = usize::from(neural::supports(template.ch));
+            totals[group] += 1;
+            for (count, k) in hits[group].iter_mut().zip([1, 8, 16]) {
+                *count += usize::from(results[..k].contains(&template.ch));
+            }
+        }
+        for (i, name) in ["Template only", "In both models"].iter().enumerate() {
+            println!("{name} top 1/8/16 hits out of {}: {:?}", totals[i], hits[i]);
+            assert!(hits[i][0] * 4 >= totals[i] * 3);
+            assert!(hits[i][1] * 100 >= totals[i] * 99);
+        }
     }
 
     fn check(expected: char, paths: &[&[(i32, i32)]]) {
@@ -418,6 +478,17 @@ mod tests {
     }
 
     #[test]
+    fn old_signatures_are_ignored_but_preferences_survive() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"disabled":true,"stabilizer":"Strong","ink_v1":[{"ch":"山","signature":[1,2,3,4]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(profile.len(), 0);
+        assert!(profile.disabled);
+        assert_eq!(profile.stabilizer, Stabilizer::Strong);
+    }
+
+    #[test]
     fn contextual_ranking_uses_neighbors_without_personal_data() {
         let profile = Profile::default();
         let result = Recognition {
@@ -435,6 +506,89 @@ mod tests {
         assert!(candidates(&vec![]).is_empty());
         let dot = pos2(0.5, 0.5);
         assert_eq!(candidates(&vec![vec![dot, dot]]).len(), 16);
+    }
+
+    #[test]
+    fn clear_template_match_beats_a_neural_lookalike() {
+        // Two marks on the left of 决 distinguish it from 決.
+        assert!(!neural::supports('决') && neural::supports('決'));
+        let template = TEMPLATES.iter().find(|t| t.ch == '决').unwrap();
+        let mut paths = template.paths;
+        let ink = read_paths(&mut paths, template.strokes);
+        assert_eq!(candidates(&ink)[0], '决');
+    }
+
+    #[test]
+    fn cursive_light() {
+        // Approximation of a joined 光 with the upper dots swept into
+        // a loop and the legs drawn as a single return stroke.
+        let points = [
+            (206, 179),
+            (210, 180),
+            (213, 190),
+            (216, 214),
+            (222, 243),
+            (221, 248),
+            (215, 250),
+            (206, 249),
+            (168, 237),
+            (152, 229),
+            (162, 219),
+            (175, 216),
+            (212, 209),
+            (249, 209),
+            (263, 212),
+            (263, 222),
+            (255, 233),
+            (240, 245),
+            (217, 258),
+            (192, 267),
+            (120, 284),
+            (169, 271),
+            (202, 265),
+            (219, 264),
+            (179, 296),
+            (147, 324),
+            (132, 342),
+            (127, 355),
+            (139, 352),
+            (172, 330),
+            (216, 302),
+            (230, 297),
+            (236, 297),
+            (244, 303),
+            (257, 323),
+            (267, 332),
+            (282, 339),
+            (308, 346),
+        ];
+        let path: Vec<_> = points
+            .iter()
+            .map(|&(x, y)| pos2(x as f32 / 316., y as f32 / 316.))
+            .collect();
+        for level in [Stabilizer::Off, Stabilizer::Light, Stabilizer::Strong] {
+            for cuts in [&[][..], &[9, 14, 20, 23, 27], &[20, 27]] {
+                let mut start = 0;
+                let mut ink = Ink::new();
+                for end in cuts.iter().copied().chain([path.len() - 1]) {
+                    ink.push(level.smooth(&path[start..=end]));
+                    start = end;
+                }
+                let results = candidates(&ink);
+                assert_eq!(results[0], '光', "{level:?} {cuts:?} {results:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn light_and_lookalikes_keep_their_standard_form() {
+        for ch in "光先火欠夫矢天米麦亥文虫".chars() {
+            let template = TEMPLATES.iter().find(|t| t.ch == ch).unwrap();
+            let mut paths = template.paths;
+            let ink = read_paths(&mut paths, template.strokes);
+            let results = candidates(&ink);
+            assert_eq!(results[0], ch, "{ch} {results:?}");
+        }
     }
 
     #[test]
