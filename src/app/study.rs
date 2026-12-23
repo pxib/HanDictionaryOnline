@@ -88,9 +88,7 @@ impl App {
                 || dictionary::exact_match(word, &surface)
         });
         for i in primary {
-            let mut w = self.results[i].clone();
-            w.prioritize_meanings(&self.searched);
-            ui.push_id(i, |ui| self.word_row(ui, &w, None));
+            ui.push_id(i, |ui| self.word_row(ui, i, None));
         }
         if !other.is_empty() {
             let heading = format!(
@@ -109,19 +107,25 @@ impl App {
             ui.add_space(12.);
             if self.other_results_open {
                 for i in other {
-                    let mut w = self.results[i].clone();
-                    w.prioritize_meanings(&self.searched);
-                    ui.push_id(i, |ui| self.word_row(ui, &w, None));
+                    ui.push_id(i, |ui| self.word_row(ui, i, None));
                 }
             }
         }
     }
 
-    fn word_row(&mut self, ui: &mut Ui, word: &Word, location: Option<(usize, usize)>) {
-        if location.is_none()
+    fn word_row(&mut self, ui: &mut Ui, index: usize, list: Option<usize>) {
+        let word = match list {
+            Some(i) => &self.library.lists[i].words[index],
+            None => &self.results[index],
+        };
+        let location = list.map(|i| (i, index));
+        if list.is_none()
             && let Some(found) = &word.inflection
             && !found.analyses.is_empty()
         {
+            let mut word = word.clone();
+            word.prioritize_meanings(&self.searched);
+            let found = word.inflection.as_ref().unwrap();
             Frame::new()
                 .fill(WHITE)
                 .stroke(Stroke::new(1., LINE))
@@ -135,7 +139,7 @@ impl App {
                 .show(ui, |ui| {
                     let r = row(ui, 115.);
                     if ui.is_rect_visible(r) {
-                        self.word_row_content(ui, r, word, location);
+                        self.word_row_content(ui, r, &word, location);
                     }
                     let divider = ui.next_widget_position();
                     let width = ui.available_width();
@@ -154,8 +158,12 @@ impl App {
         } else {
             let r = row(ui, 115.);
             if ui.is_rect_visible(r) {
+                let mut word = word.clone();
+                if list.is_none() {
+                    word.prioritize_meanings(&self.searched);
+                }
                 panel(ui, r);
-                self.word_row_content(ui, r, word, location);
+                self.word_row_content(ui, r, &word, location);
             }
         }
         ui.add_space(12.);
@@ -385,13 +393,17 @@ impl App {
                 continue;
             }
             let r = row(ui, 90.);
-            panel(ui, r);
-            if self.list_row(ui, r, i, quiz) {
-                if quiz {
-                    self.start(i);
-                } else {
-                    self.go(Page::List(i));
+            if ui.is_rect_visible(r) {
+                panel(ui, r);
+                if self.list_row(ui, r, i, quiz) {
+                    if quiz {
+                        self.start(i);
+                    } else {
+                        self.go(Page::List(i));
+                    }
                 }
+            } else {
+                ui.skip_ahead_auto_ids(1);
             }
             ui.add_space(12.);
         }
@@ -485,8 +497,7 @@ impl App {
                 continue;
             }
             shown += 1;
-            let word = w.clone();
-            ui.push_id(n, |ui| self.word_row(ui, &word, Some((i, n))));
+            ui.push_id(n, |ui| self.word_row(ui, n, Some(i)));
         }
         if shown == 0 {
             let r = row(ui, 125.);

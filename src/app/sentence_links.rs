@@ -946,6 +946,9 @@ impl SentenceLinks {
         let painter = ui.painter().with_clip_rect(clip);
         let id = ui.next_auto_id();
         ui.skip_ahead_auto_ids(1);
+        if !clip.is_positive() || !ui.is_rect_visible(clip) {
+            return None;
+        }
         for row in &layout.rows {
             painter.galley(origin + vec2(0., row.base_y), row.galley.clone(), INK);
             for (x, annotation) in &row.ruby {

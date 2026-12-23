@@ -13,6 +13,7 @@ pub(super) struct WordPage {
     conjugation_variety: Option<Section>,
     conjugation_group: i32,
     conjugation_query: String,
+    conjugation_rows: Option<ConjugationRows>,
     sentences: Vec<tatoeba::Sentence>,
     sentence_next: Option<String>,
     sentence_pending: Option<tatoeba::Pending>,
@@ -28,6 +29,10 @@ impl App {
         ja: &str,
         make: impl FnOnce() -> Option<crate::sentences::Example>,
     ) {
+        if !ui.is_rect_visible(r) {
+            ui.skip_ahead_auto_ids(1);
+            return;
+        }
         let index = self
             .library
             .sentences
@@ -106,6 +111,7 @@ impl App {
             conjugation_variety: None,
             conjugation_group: 0,
             conjugation_query: String::new(),
+            conjugation_rows: None,
             sentences: Vec::new(),
             sentence_next,
             sentence_pending: None,
@@ -592,6 +598,10 @@ impl App {
             card(&mut main, |ui| {
                 for [t, r] in alternatives {
                     let row = row(ui, 73.);
+                    if !ui.is_rect_visible(row) {
+                        ui.skip_ahead_auto_ids(1);
+                        continue;
+                    }
                     let res = hit(ui, row);
                     furigana(
                         ui,
@@ -668,6 +678,10 @@ impl App {
                     card(&mut side, |ui| {
                         for (n, w) in state.related.iter().enumerate() {
                             let r = row(ui, 102.);
+                            if !ui.is_rect_visible(r) {
+                                ui.skip_ahead_auto_ids(1);
+                                continue;
+                            }
                             if n > 0 {
                                 line(ui, r.min, r.right_top());
                             }
@@ -837,7 +851,6 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
     let group = state.conjugation_group;
     let variety = state.conjugation_variety;
     let query = dictionary::normalize(state.conjugation_query.trim());
-    let matching = |value: &str| conjugation_search_matches(value, &query);
     let mut scroll = ScrollArea::vertical()
         .id_salt("conjugation forms")
         .auto_shrink([false, false])
@@ -846,11 +859,36 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
     if changed {
         scroll = scroll.vertical_scroll_offset(0.);
     }
+    let key = (variety, group, query);
+    if state
+        .conjugation_rows
+        .as_ref()
+        .is_none_or(|rows| rows.key != key)
+    {
+        state.conjugation_rows = Some(ConjugationRows::new(d, key));
+    }
+    let rows = state.conjugation_rows.as_mut().unwrap();
     scroll.show(ui, |ui| {
-        let mut any = false;
+        rows.show(ui);
+    });
+    close
+}
+
+struct ConjugationRows {
+    key: (Option<Section>, i32, String),
+    rows: Vec<ConjugationRow>,
+    layout: Option<(f32, f32, bool)>,
+}
+
+impl ConjugationRows {
+    fn new(d: &Details, key: (Option<Section>, i32, String)) -> Self {
+        use crate::conjugation::groups;
+        let (variety, group, query) = &key;
+        let matching = |value: &str| conjugation_search_matches(value, query);
+        let mut rows = Vec::new();
         for form in d.conjugation.iter().filter(|form| {
             variety.is_none_or(|section| section == Section::Modern)
-                && (group == 0 || groups::common(form.label) & group != 0)
+                && (*group == 0 || groups::common(form.label) & group != 0)
         }) {
             let readings = d
                 .conjugation_readings
@@ -867,21 +905,19 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             {
                 continue;
             }
-            any = true;
             let mut label = form.label.to_owned();
             label[0..1].make_ascii_uppercase();
-            conjugation_row(
-                ui,
+            rows.push(ConjugationRow::new(
                 &label,
                 &form.variants.iter().map(String::as_str).collect::<Vec<_>>(),
                 &readings,
                 None,
                 variety.is_none().then_some(Section::Modern),
-            );
+            ));
         }
         for form in d.advanced_conjugation.iter().filter(|form| {
             variety.is_none_or(|section| form.section == section)
-                && (group == 0 || form.groups & group != 0)
+                && (*group == 0 || form.groups & group != 0)
         }) {
             let readings = d
                 .advanced_readings
@@ -897,20 +933,26 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             {
                 continue;
             }
-            any = true;
-            conjugation_row(
-                ui,
+            rows.push(ConjugationRow::new(
                 form.usage,
                 &[&form.spelling],
                 &readings,
                 form.expansion.as_deref(),
                 variety.is_none().then_some(form.section),
-            );
+            ));
         }
-        if !any {
+        Self {
+            key,
+            rows,
+            layout: None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        if self.rows.is_empty() {
             para(
                 ui,
-                if query.is_empty() {
+                if self.key.2.is_empty() {
                     "No conjugations match your filters."
                 } else {
                     "No conjugations match your search."
@@ -918,9 +960,27 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
                 font(16.),
                 MUTED,
             );
+            return;
         }
-    });
-    close
+        let show_romaji = ui.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("show_romaji"))
+                .unwrap_or(true)
+        });
+        let layout = (
+            ui.available_width(),
+            ui.ctx().pixels_per_point(),
+            show_romaji,
+        );
+        if self.layout != Some(layout) {
+            for row in &mut self.rows {
+                row.height = None;
+            }
+            self.layout = Some(layout);
+        }
+        for row in &mut self.rows {
+            row.show(ui, show_romaji);
+        }
+    }
 }
 
 fn conjugation_search_matches(value: &str, normalized_query: &str) -> bool {
@@ -931,29 +991,26 @@ fn conjugation_search_matches(value: &str, normalized_query: &str) -> bool {
             && value.to_romaji().to_lowercase().contains(normalized_query))
 }
 
-fn conjugation_row(
-    ui: &mut Ui,
-    label: &str,
-    spellings: &[&str],
-    readings: &[&str],
-    expansion: Option<&str>,
+struct ConjugationRow {
+    label: String,
+    spelling: String,
+    reading: String,
+    roman: String,
+    expansion: Option<String>,
     variety: Option<Section>,
-) {
-    use wana_kana::{ConvertJapanese, IsJapaneseChar};
-    let width = ui.available_width();
-    let label_width = (width * 0.36).min(220.);
-    let value_width = (width - label_width - 14.).max(1.);
-    let painter = ui.painter();
-    let label = painter.layout(label.to_owned(), bold(14.), MUTED, label_width);
-    let variety = variety
-        .map(|section| painter.layout(section.name().to_owned(), font(12.), MUTED, label_width));
-    let spelling = painter.layout(spellings.join(" · "), jp(19.), INK, value_width);
-    let show_romaji = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("show_romaji"))
-            .unwrap_or(true)
-    });
-    let mut roman = Vec::new();
-    if show_romaji {
+    height: Option<f32>,
+}
+
+impl ConjugationRow {
+    fn new(
+        label: &str,
+        spellings: &[&str],
+        readings: &[&str],
+        expansion: Option<&str>,
+        variety: Option<Section>,
+    ) -> Self {
+        use wana_kana::{ConvertJapanese, IsJapaneseChar};
+        let mut roman = Vec::new();
         for value in spellings
             .iter()
             .chain(readings)
@@ -964,49 +1021,152 @@ fn conjugation_row(
                 roman.push(value);
             }
         }
+        let readings = readings
+            .iter()
+            .copied()
+            .filter(|value| !spellings.contains(value))
+            .collect::<Vec<_>>();
+        Self {
+            label: label.to_owned(),
+            spelling: spellings.join(" · "),
+            reading: readings.join(" · "),
+            roman: roman.join(" · "),
+            expansion: expansion.map(str::to_owned),
+            variety,
+            height: None,
+        }
     }
-    let roman = (!roman.is_empty())
-        .then(|| painter.layout(roman.join(" · "), font(14.), MUTED, value_width));
-    let readings: Vec<_> = readings
-        .iter()
-        .copied()
-        .filter(|value| !spellings.contains(value))
-        .collect();
-    let reading = (!readings.is_empty())
-        .then(|| painter.layout(readings.join(" · "), jp(14.), MUTED, value_width));
-    let expansion =
-        expansion.map(|text| painter.layout(text.to_owned(), jp(14.), MUTED, value_width));
-    let value_height = spelling.size().y
-        + reading.as_ref().map_or(0., |g| g.size().y + 2.)
-        + roman.as_ref().map_or(0., |g| g.size().y + 2.)
-        + expansion.as_ref().map_or(0., |g| g.size().y + 2.);
-    let label_height = label.size().y + variety.as_ref().map_or(0., |g| g.size().y + 2.);
-    let area = row(ui, label_height.max(value_height) + 14.);
-    let label_bottom = label.size().y;
-    ui.painter().galley(area.min + vec2(0., 6.), label, MUTED);
-    if let Some(variety) = variety {
-        ui.painter()
-            .galley(area.min + vec2(0., 8. + label_bottom), variety, MUTED);
+
+    fn show(&mut self, ui: &mut Ui, show_romaji: bool) {
+        // Measure wrapped rows once for this width. Off-screen rows still occupy
+        // their full space so the scroll position and scrollbar remain accurate.
+        if let Some(height) = self.height
+            && !ui.is_rect_visible(rect(
+                ui.next_widget_position(),
+                ui.available_width(),
+                height,
+            ))
+        {
+            row(ui, height);
+            return;
+        }
+        let width = ui.available_width();
+        let label_width = (width * 0.36).min(220.);
+        let value_width = (width - label_width - 14.).max(1.);
+        let painter = ui.painter();
+        let label = painter.layout(self.label.clone(), bold(14.), MUTED, label_width);
+        let variety = self.variety.map(|section| {
+            painter.layout(section.name().to_owned(), font(12.), MUTED, label_width)
+        });
+        let spelling = painter.layout(self.spelling.clone(), jp(19.), INK, value_width);
+        let roman = (show_romaji && !self.roman.is_empty())
+            .then(|| painter.layout(self.roman.clone(), font(14.), MUTED, value_width));
+        let reading = (!self.reading.is_empty())
+            .then(|| painter.layout(self.reading.clone(), jp(14.), MUTED, value_width));
+        let expansion = self
+            .expansion
+            .as_ref()
+            .map(|text| painter.layout(text.clone(), jp(14.), MUTED, value_width));
+        let value_height = spelling.size().y
+            + reading.as_ref().map_or(0., |g| g.size().y + 2.)
+            + roman.as_ref().map_or(0., |g| g.size().y + 2.)
+            + expansion.as_ref().map_or(0., |g| g.size().y + 2.);
+        let label_height = label.size().y + variety.as_ref().map_or(0., |g| g.size().y + 2.);
+        let height = label_height.max(value_height) + 14.;
+        self.height = Some(height);
+        let area = row(ui, height);
+        if !ui.is_rect_visible(area) {
+            return;
+        }
+        let label_bottom = label.size().y;
+        ui.painter().galley(area.min + vec2(0., 6.), label, MUTED);
+        if let Some(variety) = variety {
+            ui.painter()
+                .galley(area.min + vec2(0., 8. + label_bottom), variety, MUTED);
+        }
+        let mut pos = area.min + vec2(label_width + 14., 5.);
+        let spelling_height = spelling.size().y;
+        ui.painter().galley(pos, spelling, INK);
+        pos.y += spelling_height + 2.;
+        if let Some(reading) = reading {
+            let height = reading.size().y;
+            ui.painter().galley(pos, reading, MUTED);
+            pos.y += height + 2.;
+        }
+        if let Some(roman) = roman {
+            let height = roman.size().y;
+            ui.painter().galley(pos, roman, MUTED);
+            pos.y += height + 2.;
+        }
+        if let Some(expansion) = expansion {
+            ui.painter().galley(pos, expansion, MUTED);
+        }
+        line(ui, area.left_bottom(), area.right_bottom());
     }
-    let mut pos = area.min + vec2(label_width + 14., 5.);
-    let spelling_height = spelling.size().y;
-    ui.painter().galley(pos, spelling, INK);
-    pos.y += spelling_height + 2.;
-    if let Some(reading) = reading {
-        let height = reading.size().y;
-        ui.painter().galley(pos, reading, MUTED);
-        pos.y += height + 2.;
-    }
-    if let Some(roman) = roman {
-        let height = roman.size().y;
-        ui.painter().galley(pos, roman, MUTED);
-        pos.y += height + 2.;
-    }
-    if let Some(expansion) = expansion {
-        ui.painter().galley(pos, expansion, MUTED);
-    }
-    line(ui, area.left_bottom(), area.right_bottom());
 }
+
+#[test]
+fn conjugation_rows_keep_scroll_extent_and_remeasure_when_romaji_changes() {
+    let ctx = Context::default();
+    setup(&ctx);
+    let mut rows = ConjugationRows {
+        key: (None, 0, String::new()),
+        rows: (0..150)
+            .map(|i| {
+                ConjugationRow::new(
+                    &format!("Form {i}"),
+                    &["食べられなかった"],
+                    &["たべられなかった"],
+                    None,
+                    Some(Section::Modern),
+                )
+            })
+            .collect(),
+        layout: None,
+    };
+    let mut draw = |offset, show_romaji| {
+        set_show_romaji(&ctx, show_romaji);
+        let mut content_height = 0.;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 640., 240.)),
+                ..Default::default()
+            },
+            |ui| {
+                content_height = ScrollArea::vertical()
+                    .max_height(200.)
+                    .auto_shrink([false, false])
+                    .vertical_scroll_offset(offset)
+                    .show(ui, |ui| rows.show(ui))
+                    .content_size
+                    .y;
+            },
+        );
+        let painted = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some(text.galley.text().to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        (content_height, painted)
+    };
+    let (height, first) = draw(0., true);
+    assert!(height > 200.);
+    assert!(first.iter().any(|text| text == "Form 0"));
+    assert!(!first.iter().any(|text| text == "Form 149"));
+    let (scrolled_height, last) = draw(height - 200., true);
+    assert_eq!(height, scrolled_height);
+    assert!(last.iter().any(|text| text == "Form 149"));
+    assert!(!last.iter().any(|text| text == "Form 0"));
+    let (shorter_height, _) = draw(0., false);
+    assert!(shorter_height < height);
+}
+
 fn heading(ui: &mut Ui, i: Icon, label: &str) {
     let r = row(ui, 31.);
     icon(ui, i, r.left_center() + vec2(11., 0.), 20., RED);
@@ -1030,7 +1190,9 @@ fn para(ui: &mut Ui, value: &str, f: FontId, c: Color32) {
         .painter()
         .layout(value.to_owned(), f, c, ui.available_width());
     let r = row(ui, galley.size().y);
-    ui.painter().galley(r.min, galley, c);
+    if ui.is_rect_visible(r) {
+        ui.painter().galley(r.min, galley, c);
+    }
 }
 fn key_value(ui: &mut Ui, label: &str, value: &str) {
     if value.is_empty() {

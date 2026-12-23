@@ -145,6 +145,10 @@ impl App {
         self.toast = Some((s.into(), Instant::now() + Duration::from_secs(2)));
     }
     fn sentence_speaker(&mut self, ui: &mut Ui, area: Rect, sentence: &str) {
+        if !ui.is_rect_visible(area) {
+            ui.skip_ahead_auto_ids(1);
+            return;
+        }
         let active = self.pronunciation.as_ref().filter(|pending| {
             matches!(&pending.utterance, audio::Utterance::Sentence(text) if text == sentence)
         });
