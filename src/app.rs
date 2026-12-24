@@ -65,7 +65,10 @@ pub struct App {
     last_view: Option<Id>,
     new_results: bool,
     art: Option<TextureHandle>,
+    feature_day: Option<u64>,
+    featured_words: Vec<dictionary::FeaturedWord>,
     feature: usize,
+    pending_featured: Option<dictionary::PendingFeatured>,
     query: String,
     searched: String,
     lookup: search::State,
@@ -96,11 +99,6 @@ impl App {
         let error = loaded.as_ref().err().map(|_| {
             "Could not read library.json. Changes are temporary to protect your file.".to_owned()
         });
-        let day = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            / 86400;
         let library = loaded.unwrap_or_default();
         set_animations(ctx, library.animations);
         Self {
@@ -112,7 +110,10 @@ impl App {
             error,
             art: None,
             page: Page::Dictionary,
-            feature: day as usize % FEATURES.len(),
+            feature_day: None,
+            featured_words: Vec::new(),
+            feature: 0,
+            pending_featured: None,
             toast: None,
             query: String::new(),
             searched: String::new(),
@@ -856,89 +857,127 @@ impl App {
             }
         }
     }
-    fn home(&mut self, ui: &mut Ui) {
-        let width = ui.available_width();
-        let gap = if width < 900. { 20. } else { 32. };
-        let w = (width - gap) * 0.615;
-        let area = row(ui, 391.);
-        let mut primary = ui.new_child(UiBuilder::new().max_rect(rect(area.min, w, area.height())));
-        let mut side = ui.new_child(UiBuilder::new().max_rect(rect(
-            area.min + vec2(w + gap, 0.),
-            width - w - gap,
-            area.height(),
-        )));
-        let head = row(&mut primary, 34.);
+    fn home_feature(&mut self, primary: &mut Ui, w: f32) {
+        const SECONDS_PER_DAY: u64 = 86_400;
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let day = elapsed / SECONDS_PER_DAY;
+        primary.ctx().request_repaint_after(Duration::from_secs(
+            SECONDS_PER_DAY - elapsed % SECONDS_PER_DAY,
+        ));
+        if self.feature_day != Some(day) {
+            self.feature_day = Some(day);
+            self.featured_words.clear();
+            self.feature = 0;
+            self.pending_featured = Some(dictionary::fetch_featured(day, primary.ctx().clone()));
+        }
+        if let Some(pending) = &self.pending_featured {
+            match pending.try_recv() {
+                Ok(words) => {
+                    self.featured_words = words;
+                    self.pending_featured = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_featured = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let head = row(primary, 34.);
         icon(
-            &primary,
+            primary,
             Icon::Sun,
             head.left_center() + vec2(12., 0.),
             24.,
             RED,
         );
-        let features = &*FEATURES;
-        let day = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            / 86400;
-        let heading = if self.feature == day as usize % features.len() {
+        let action = rect(head.right_top() - vec2(133., 0.), 133., 34.);
+        if self.featured_words.len() > 1
+            && button(primary, action, "Another word", Some(Icon::Shuffle), Plain)
+        {
+            self.feature = (self.feature + 1) % self.featured_words.len();
+        } else if self.featured_words.is_empty()
+            && self.pending_featured.is_none()
+            && button(primary, action, "Retry", None, Plain)
+        {
+            self.pending_featured = Some(dictionary::fetch_featured(day, primary.ctx().clone()));
+        }
+        let heading = if self.feature == 0 {
             "Word of the day"
         } else {
             "Featured word"
         };
         text(
-            &primary,
+            primary,
             head.left_center() + vec2(34., 0.),
             heading,
             bold(22.),
             INK,
         );
-        if button(
-            &mut primary,
-            rect(head.right_top() - vec2(133., 0.), 133., 34.),
-            "Another word",
-            Some(Icon::Shuffle),
-            Plain,
-        ) {
-            self.feature = (self.feature + 1) % features.len();
-        }
         primary.add_space(16.);
-        let (word, sentence, translation) = &features[self.feature];
+        let Some((word, example)) = self.featured_words.get(self.feature).cloned() else {
+            let card = row(primary, 199.);
+            panel(primary, card);
+            let message = if self.pending_featured.is_some() {
+                "Loading words from Jisho…"
+            } else {
+                "Featured words are unavailable from Jisho."
+            };
+            fit(
+                primary,
+                card.shrink2(vec2(27., 0.)),
+                message,
+                font(16.),
+                MUTED,
+            );
+            return;
+        };
         let sentence_width = (w - 82.).max(1.);
-        let mut sentence_font = font(20.);
-        let width = primary
-            .painter()
-            .layout_no_wrap(sentence.to_string(), sentence_font.clone(), INK)
-            .size()
-            .x;
-        if width > sentence_width {
-            sentence_font.size = (sentence_font.size * sentence_width / width).max(13.);
-        }
-        let sentence_layout = self.sentence_links.layout(
-            &primary,
-            sentence,
-            sentence_font,
-            sentence_width,
-            Some(word),
+        let sentence_layout = example.as_ref().map(|[sentence, _, _]| {
+            let mut sentence_font = font(20.);
+            let width = primary
+                .painter()
+                .layout_no_wrap(sentence.clone(), sentence_font.clone(), INK)
+                .size()
+                .x;
+            if width > sentence_width {
+                sentence_font.size = (sentence_font.size * sentence_width / width).max(13.);
+            }
+            self.sentence_links.layout(
+                primary,
+                sentence,
+                sentence_font,
+                sentence_width,
+                Some(&word),
+            )
+        });
+        let card = row(
+            primary,
+            sentence_layout
+                .as_ref()
+                .map_or(199., |layout| 305. + layout.size.y),
         );
-        let card = row(&mut primary, 305. + sentence_layout.size.y);
-        panel(&primary, card);
+        panel(primary, card);
         let p = card.min + vec2(27., 0.);
+        let word_width = (card.width() - 220.).max(100.);
+        let size = (word_width / word.term.chars().count() as f32).clamp(18., 48.);
         let word_hit = hit(
-            &mut primary,
+            primary,
             rect(
                 p + vec2(0., 13.),
-                word.term.chars().count() as f32 * 48.,
+                (word.term.chars().count() as f32 * size).min(word_width),
                 108.,
             ),
         )
         .on_hover_text("Open word page");
         let word_rect = furigana(
-            &primary,
-            rect(p + vec2(0., 12.), (card.width() - 220.).max(100.), 110.),
+            primary,
+            rect(p + vec2(0., 12.), word_width, 110.),
             &word.term,
             &word.reading,
-            48.,
+            size,
             hover_color(&word_hit, INK, RED),
             FuriganaLayout::Headword,
         );
@@ -946,49 +985,92 @@ impl App {
             self.show_word(word.clone());
         }
         if button(
-            &mut primary,
-            rect(word_rect.right_center() + vec2(9., -16.), 32., 32.),
+            primary,
+            rect(
+                pos2(
+                    word_rect.right().min(p.x + word_width) + 9.,
+                    word_rect.center().y - 16.,
+                ),
+                32.,
+                32.,
+            ),
             "",
             Some(Icon::Copy),
             Plain,
         ) {
-            ui.ctx().copy_text(word.term.clone());
+            primary.ctx().copy_text(word.term.clone());
             self.notify("Word copied");
         }
-        self.add_button(&mut primary, card.right_top() + vec2(-149., 28.), word);
-        let tag = rect(p + vec2(0., 144.), 61., 27.);
-        primary.painter().rect_filled(tag, 6, rgb(228, 242, 236));
-        center(&primary, tag.center(), &word.kind, bold(14.), GREEN);
+        self.add_button(primary, card.right_top() + vec2(-149., 28.), &word);
+        let mut meaning_x = p.x;
+        if !word.kind.is_empty() {
+            let label_width = primary
+                .painter()
+                .layout_no_wrap(word.kind.clone(), bold(14.), GREEN)
+                .size()
+                .x;
+            let tag = rect(
+                p + vec2(0., 144.),
+                (label_width + 16.).min((card.width() - 54.) * 0.42),
+                27.,
+            );
+            primary.painter().rect_filled(tag, 6, rgb(228, 242, 236));
+            fit(
+                primary,
+                tag.shrink2(vec2(8., 0.)),
+                &word.kind,
+                bold(14.),
+                GREEN,
+            );
+            meaning_x = tag.right() + 14.;
+        }
         fit(
-            &primary,
-            rect(tag.right_top() + vec2(14., -3.), card.width() - 126., 33.),
+            primary,
+            rect(
+                pos2(meaning_x, p.y + 141.),
+                card.right() - 27. - meaning_x,
+                33.,
+            ),
             &word.meanings[0],
             font(18.),
             INK,
         );
+        text(primary, p + vec2(0., 184.), "Jisho.org", font(13.), MUTED);
+        let (Some([sentence, translation, credit]), Some(sentence_layout)) =
+            (example.as_ref(), sentence_layout)
+        else {
+            return;
+        };
         line(
-            &primary,
+            primary,
             p + vec2(0., 199.),
             card.right_top() + vec2(-27., 199.),
         );
-        text(
-            &primary,
+        let label = text(
+            primary,
             p + vec2(0., 228.),
             "Example sentence",
             bold(14.5),
             MUTED,
         );
+        if !credit.is_empty() {
+            primary
+                .interact(
+                    label,
+                    Id::unique("featured example credit"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(format!("Tatoeba {credit} · CC BY 2.0 FR"));
+        }
         let sentence_area = rect(p + vec2(0., 245.), sentence_width, sentence_layout.size.y);
-        if let Some(word) = self.sentence_links.paint(
-            &mut primary,
-            sentence_area.min,
-            &sentence_layout,
-            sentence_area,
-        ) {
+        if let Some(word) =
+            self.sentence_links
+                .paint(primary, sentence_area.min, &sentence_layout, sentence_area)
+        {
             self.show_word(word);
         }
         self.sentence_speaker(
-            &mut primary,
+            primary,
             rect(
                 pos2(
                     p.x + sentence_layout.size.x.min(sentence_width) + 5.,
@@ -1000,12 +1082,25 @@ impl App {
             sentence,
         );
         fit(
-            &primary,
+            primary,
             rect(pos2(p.x, sentence_area.bottom() + 4.), w - 48., 36.),
             translation,
             font(16.),
             MUTED,
         );
+    }
+    fn home(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let gap = if width < 900. { 20. } else { 32. };
+        let w = (width - gap) * 0.615;
+        let area = row(ui, 391.);
+        let mut primary = ui.new_child(UiBuilder::new().max_rect(rect(area.min, w, area.height())));
+        let mut side = ui.new_child(UiBuilder::new().max_rect(rect(
+            area.min + vec2(w + gap, 0.),
+            width - w - gap,
+            area.height(),
+        )));
+        self.home_feature(&mut primary, w);
         let head = row(&mut side, 34.);
         icon(
             &side,

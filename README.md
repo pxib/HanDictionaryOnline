@@ -14,7 +14,7 @@ The local dictionary is optional. For offline dictionary searches and supplement
 4. Open **Dashboard** and choose **Learn 10 new**, or choose a skill in **My lists** and select **Start quiz**. Answer with keys **1–4** or the mouse and press **Enter** to continue. Word quizzes use the first meaning, which you can customize with the pencil.
 5. Review the score and retry missed cards. Each answer updates your schedule immediately. Completed quizzes also update the totals on the Quiz page. **Resume quiz** returns to an unfinished session while Kotoba is open. Starting another quiz replaces that session.
 
-Three editable starter lists contain 45 words. The word of the day rotates through 12 entries with examples based on the UTC date at launch.
+Three editable starter lists contain 45 words. The Dictionary homepage fetches a page of JLPT vocabulary from Jisho in the background. The UTC date determines the page and the word of the day. **Another word** cycles through the other entries in that batch. Matching example sentences appear when available in the optional local dictionary. If Jisho is unavailable, use **Retry** to try again.
 
 Inflected searches such as 取り戻せなかった show the matching dictionary form, grammatical analyses and conjugation chains at the bottom of the result card. The breakdown also appears when opening that result's word page.
 

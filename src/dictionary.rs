@@ -4,6 +4,7 @@ use crate::{
     reference,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::Deserialize;
 use std::{sync::mpsc, thread, time::Duration};
 use unicode_normalization::UnicodeNormalization;
@@ -209,8 +210,12 @@ fn parse(response: Response, query: &str) -> Vec<Word> {
 }
 
 fn lookup(query: &str) -> Result<Vec<Word>, ureq::Error> {
+    lookup_page(query, 1)
+}
+
+fn lookup_page(query: &str, page: u32) -> Result<Vec<Word>, ureq::Error> {
     let url = format!(
-        "https://jisho.org/api/v1/search/words?keyword={}",
+        "https://jisho.org/api/v1/search/words?keyword={}&page={page}",
         utf8_percent_encode(query, NON_ALPHANUMERIC)
     );
     let response = ureq::get(&url)
@@ -222,6 +227,49 @@ fn lookup(query: &str) -> Result<Vec<Word>, ureq::Error> {
         .body_mut()
         .read_json()?;
     Ok(parse(response, query))
+}
+
+pub type FeaturedWord = (Word, Option<[String; 3]>);
+pub type PendingFeatured = mpsc::Receiver<Vec<FeaturedWord>>;
+
+fn featured_words(
+    day: u64,
+    lookup: impl FnOnce(&str, u32) -> Result<Vec<Word>, ureq::Error>,
+) -> Result<Vec<FeaturedWord>, ureq::Error> {
+    let mut rng = StdRng::seed_from_u64(day);
+    let query = format!("#jlpt-n{}", rng.random_range(1..=5));
+    let page = rng.random_range(1..=8);
+    let mut words = lookup(&query, page)?;
+    words.sort_by(|a, b| (&a.term, &a.reading).cmp(&(&b.term, &b.reading)));
+    words.dedup_by(|a, b| a.same(b));
+    words.shuffle(&mut rng);
+    Ok(words
+        .into_iter()
+        .map(|word| {
+            let example =
+                reference::find(&word.term, &word.reading, &word.meanings[0]).and_then(|entry| {
+                    entry
+                        .senses
+                        .into_iter()
+                        .flat_map(|sense| sense.examples)
+                        .find(|[ja, en, _]| !ja.is_empty() && !en.is_empty())
+                });
+            (word, example)
+        })
+        .collect())
+}
+
+pub fn fetch_featured(day: u64, ctx: egui::Context) -> PendingFeatured {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        if send
+            .send(featured_words(day, lookup_page).unwrap_or_default())
+            .is_ok()
+        {
+            ctx.request_repaint();
+        }
+    });
+    receive
 }
 
 fn verify_online(word: &mut Word, candidates: &conjugation::Candidates, surface: &str) {
@@ -343,6 +391,30 @@ pub fn search(query: String, ctx: egui::Context) -> Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn featured_selection_uses_jisho_results_in_a_stable_daily_order() {
+        let words = vec![
+            Word::new("鳥", "とり", "bird", "Noun"),
+            Word::new("走る", "はしる", "to run", "Verb"),
+            Word::new("鳥", "とり", "bird", "Noun"),
+        ];
+        let select = |words| {
+            featured_words(20_000, |query, page| {
+                assert!(query.starts_with("#jlpt-n"));
+                assert!((1..=8).contains(&page));
+                Ok(words)
+            })
+            .unwrap()
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect::<Vec<_>>()
+        };
+        let first = select(words.clone());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first, select(words.into_iter().rev().collect()));
+    }
+
     #[test]
     fn jlpt_uses_easiest_available_level() {
         for (tags, expected) in [

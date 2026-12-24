@@ -2,6 +2,20 @@ use super::*;
 use egui::{Event, Modifiers, PointerButton, RawInput};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 
+fn test_app(ctx: &Context, path: PathBuf) -> App {
+    let mut app = App::new(ctx, path);
+    app.feature_day = Some(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 86_400,
+    );
+    let (word, ja, en) = data::featured().remove(0);
+    app.featured_words = vec![(word, Some([ja.into(), en.into(), String::new()]))];
+    app
+}
+
 fn frame(ctx: &Context, app: &mut App, width: usize, height: usize, events: Vec<Event>) {
     render_frame(ctx, app, width, height, events)
         .textures_delta
@@ -64,7 +78,7 @@ fn visible_text(output: &egui::FullOutput, label: &str) -> Option<Rect> {
 fn dialogs_scale_and_fade_over_half_a_second() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     let escape = || Event::Key {
         key: Key::Escape,
         physical_key: None,
@@ -194,7 +208,7 @@ fn stabilizer_updates_existing_ink_and_persists_without_learning() {
     use crate::handwriting::Stabilizer;
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.library.handwriting.disabled = true;
     app.library.animations = false;
     assert_eq!(app.library.handwriting.stabilizer, Stabilizer::Light);
@@ -224,7 +238,7 @@ fn stabilizer_updates_existing_ink_and_persists_without_learning() {
 fn charts_compose_offline_and_cancel_without_replacing_the_query() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.library.animations = false;
     app.query = "東".into();
     frame(&ctx, &mut app, 1180, 780, vec![]);
@@ -282,7 +296,7 @@ fn charts_compose_offline_and_cancel_without_replacing_the_query() {
 fn radical_browser_filters_and_inserts_without_a_search() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.library.animations = false;
     app.query = "大".into();
     frame(&ctx, &mut app, 1180, 780, vec![]);
@@ -322,7 +336,7 @@ fn radical_browser_filters_and_inserts_without_a_search() {
 fn handwriting_composes_query_without_submitting() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.query = "第".into();
     app.library.animations = false;
     frame(&ctx, &mut app, 1180, 780, vec![]);
@@ -384,7 +398,7 @@ fn handwriting_composes_query_without_submitting() {
 fn conjugations_open_search_and_close() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.show_word(crate::reference::local_matches("食べる").remove(0));
     frame(&ctx, &mut app, 1180, 780, vec![]);
     let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
@@ -549,7 +563,7 @@ fn wait_for_analysis(ctx: &Context, app: &mut App) {
 fn pin_from_english_sentence_search_reopens_offline() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.query = "White clouds float in the blue sky #sentences".into();
     app.search(&ctx);
     let sentence = "青空に白い雲が浮かんでいる。";
@@ -570,7 +584,7 @@ fn pin_from_english_sentence_search_reopens_offline() {
 fn search_tabs_preserve_drafts_and_open_local_results() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.library.animations = false;
     app.query = "日本語".into();
     click_text(&ctx, &mut app, "Kanji");
@@ -601,7 +615,7 @@ fn search_tabs_preserve_drafts_and_open_local_results() {
 fn stroke_preview_returns_to_the_kana_draft() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.library.animations = false;
     set_animations(&ctx, false);
     click_text(&ctx, &mut app, "Kana chart");
@@ -627,7 +641,7 @@ fn stroke_preview_returns_to_the_kana_draft() {
 fn stroke_preview_controls_and_navigation() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.library.animations = false;
     set_animations(&ctx, false);
     app.query = "永 #kanji".into();
@@ -664,8 +678,7 @@ fn stroke_preview_controls_and_navigation() {
 fn render() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
-    app.feature = 0;
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.library.animations = false;
     set_animations(&ctx, false);
     let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false);
@@ -885,12 +898,45 @@ fn render() {
     }
 }
 #[test]
+fn home_displays_fetched_words_and_handles_missing_examples() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
+    app.featured_words.clear();
+    let (send, receive) = std::sync::mpsc::channel();
+    app.pending_featured = Some(receive);
+    label_position(&ctx, &mut app, "Loading words from Jisho…");
+
+    let daily = Word::new("鳥", "とり", "bird", "Noun");
+    let another = Word::new("走る", "はしる", "to run", "Godan verb with ru ending");
+    send.send(vec![(daily, None), (another, None)]).unwrap();
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    output.textures_delta.clear();
+    assert!(visible_text(&output, "Word of the day").is_some());
+    assert!(visible_text(&output, "bird").is_some());
+    assert!(visible_text(&output, "Example sentence").is_none());
+    click_text(&ctx, &mut app, "Another word");
+    let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    output.textures_delta.clear();
+    assert!(visible_text(&output, "Featured word").is_some());
+    assert!(visible_text(&output, "to run").is_some());
+    click_text(&ctx, &mut app, "Another word");
+    label_position(&ctx, &mut app, "bird");
+
+    app.featured_words.clear();
+    let (send, receive) = std::sync::mpsc::channel();
+    app.pending_featured = Some(receive);
+    send.send(Vec::new()).unwrap();
+    label_position(&ctx, &mut app, "Featured words are unavailable from Jisho.");
+    label_position(&ctx, &mut app, "Retry");
+}
+
+#[test]
 fn add_from_home() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let path = tmp.path().join("test.json");
-    let mut app = App::new(&ctx, path.clone());
-    app.feature = 0;
+    let mut app = test_app(&ctx, path.clone());
     frame(&ctx, &mut app, 1180, 780, vec![]);
     click(&ctx, &mut app, 585., 418.);
     assert!(matches!(app.dialog, Some(Dialog::Save(_))));
@@ -910,7 +956,7 @@ fn animations_settle_and_can_be_disabled() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let path = tmp.path().join("library.json");
-    let mut app = App::new(&ctx, path.clone());
+    let mut app = test_app(&ctx, path.clone());
     let repaint = |app: &mut App| {
         let mut output = render_frame(&ctx, app, 1180, 780, vec![]);
         output.textures_delta.clear();
@@ -959,7 +1005,7 @@ fn romaji_setting_persists() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let path = tmp.path().join("library.json");
-    let mut app = App::new(&ctx, path.clone());
+    let mut app = test_app(&ctx, path.clone());
     assert!(app.library.show_romaji);
     frame(&ctx, &mut app, 1180, 780, vec![]);
     click(&ctx, &mut app, 900., 35.);
@@ -969,7 +1015,7 @@ fn romaji_setting_persists() {
     assert!(!Library::load(&path).unwrap().show_romaji);
     app.go(Page::Dictionary);
     frame(&ctx, &mut app, 1180, 780, vec![]);
-    let app = App::new(&ctx, path);
+    let app = test_app(&ctx, path);
     assert!(!app.library.show_romaji);
 }
 
@@ -978,7 +1024,7 @@ fn tts_layers_setting_persists() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let path = tmp.path().join("library.json");
-    let mut app = App::new(&ctx, path.clone());
+    let mut app = test_app(&ctx, path.clone());
     app.go(Page::Settings);
     app.library.animations = false;
     set_animations(&ctx, false);
@@ -1004,11 +1050,10 @@ fn tts_layers_setting_persists() {
 fn example_sentence_speakers_are_clickable() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.library.tts_layers = audio::TtsLayers::JishoOnly;
     app.library.animations = false;
     set_animations(&ctx, false);
-    app.feature = 0;
     frame(&ctx, &mut app, 1180, 780, vec![]);
     let deadline = Instant::now() + Duration::from_secs(5);
     let sentence = loop {
@@ -1060,7 +1105,7 @@ fn example_sentence_speakers_are_clickable() {
 fn example_sentence_particle_and_honorific_previews() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.library.animations = false;
     set_animations(&ctx, false);
     ctx.global_style_mut(|style| {
@@ -1120,14 +1165,13 @@ fn example_sentence_particle_and_honorific_previews() {
 fn featured_sentence_word_preview_and_navigation() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.library.animations = false;
     set_animations(&ctx, false);
     let mut style = (*ctx.global_style()).clone();
     style.interaction.tooltip_delay = 0.;
     style.interaction.show_tooltips_only_when_still = false;
     ctx.set_global_style(style);
-    app.feature = 0;
     frame(&ctx, &mut app, 1180, 780, vec![]);
     let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
     output.textures_delta.clear();
@@ -1161,8 +1205,7 @@ fn featured_sentence_word_preview_and_navigation() {
 fn navigate_and_restore() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
-    app.feature = 0;
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     frame(&ctx, &mut app, 1180, 780, vec![]);
     click(&ctx, &mut app, 137., 420.);
     assert_eq!(app.trail.len(), 1);
@@ -1188,7 +1231,7 @@ fn navigate_and_restore() {
 fn return_to_scrolled_results() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("library.json"));
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
     app.query = "words".into();
     app.searched = app.query.clone();
     app.results = app.library.lists[0].words.clone();
@@ -1226,7 +1269,7 @@ fn make_list_and_finish_quiz() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let path = tmp.path().join("test.json");
-    let mut app = App::new(&ctx, path.clone());
+    let mut app = test_app(&ctx, path.clone());
     app.library.animations = false;
     set_animations(&ctx, false);
     frame(&ctx, &mut app, 1180, 780, vec![]);
@@ -1266,7 +1309,7 @@ fn offline_lookup_and_save() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let path = tmp.path().join("test.json");
-    let mut app = App::new(&ctx, path.clone());
+    let mut app = test_app(&ctx, path.clone());
     app.query = "sakura".into();
     app.searched = app.query.clone();
     app.results = app.library.local(&app.query);
@@ -1286,7 +1329,7 @@ fn offline_lookup_and_save() {
 fn inflected_results_arrive_before_network_response() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.searched = "食べました".into();
     let (tx, rx) = std::sync::mpsc::channel();
     app.pending = Some(rx);
@@ -1308,7 +1351,7 @@ fn inflected_results_arrive_before_network_response() {
 fn verified_matches_group_other_results_without_hiding_exact_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.searched = "待ってる".into();
     let recovered = crate::reference::deinflected_matches(&app.searched)
         .into_iter()
@@ -1345,7 +1388,7 @@ fn verified_matches_group_other_results_without_hiding_exact_entries() {
 fn deconjugation_breakdown_is_visible_only_for_matched_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, tmp.path().join("test.json"));
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.searched = "取り戻せなかった".into();
     let local = crate::reference::deinflected_matches(&app.searched)
         .into_iter()
@@ -1422,7 +1465,7 @@ fn legacy_library_daily_review_and_partial_quiz_persist() {
     data["answered"] = 60.into();
     std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
     let ctx = Context::default();
-    let mut app = App::new(&ctx, path.clone());
+    let mut app = test_app(&ctx, path.clone());
     assert!(!app.read_error);
     assert!(app.library.learning.cards.is_empty());
     let now = chrono::Local::now();
@@ -1471,7 +1514,7 @@ fn legacy_library_daily_review_and_partial_quiz_persist() {
 }
 
 fn listening_quiz(ctx: &Context, path: PathBuf) -> App {
-    let mut app = App::new(ctx, path);
+    let mut app = test_app(ctx, path);
     app.library.lists.truncate(1);
     app.library.lists[0].words.truncate(1);
     app.library.tts_layers = audio::TtsLayers::WindowsOnly;
@@ -1530,7 +1573,7 @@ fn live_listening_exercise() {
 }
 
 fn sentence_app(ctx: &Context, path: PathBuf) -> App {
-    let mut app = App::new(ctx, path);
+    let mut app = test_app(ctx, path);
     app.library.lists.clear();
     app.library.sentences.push(crate::sentences::Pinned::new(
         &Word::new("猫", "ねこ", "Cat", "Noun"),
