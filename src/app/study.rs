@@ -204,11 +204,7 @@ impl App {
             &word.reading,
             30.,
             hover_color(&response, INK, RED),
-            if location.is_none() {
-                FuriganaLayout::Headword
-            } else {
-                FuriganaLayout::Left
-            },
+            FuriganaLayout::Headword,
         );
         let x = term.right() + 20.;
         let width = content.right() - x;
