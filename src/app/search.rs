@@ -246,7 +246,7 @@ impl App {
 
     pub(super) fn show_word_breakdown(&self) -> bool {
         japanese(&self.searched)
-            && (self.searched.contains(['。', '！', '？', '、'])
+            && (self.searched.contains(['。', '！', '？', '、', '\n'])
                 || (self.pending.is_none()
                     && self.results.is_empty()
                     && self.searched.chars().count() >= 4))

@@ -863,20 +863,37 @@ impl App {
                 - 51.,
             48.,
         );
-        let edit = ui.place(
-            edit_rect,
-            TextEdit::singleline(&mut self.query)
-                .id(id)
-                .char_limit(input::QUERY_LIMIT)
-                .frame(Frame::NONE)
-                .font(font(17.))
-                .align(egui::Align2::LEFT_CENTER)
-                .hint_text(
-                    egui::RichText::new(self.lookup.mode.hint(edit_rect.width()))
-                        .font(font(16.))
-                        .color(MUTED),
-                ),
-        );
+        let submit_key =
+            focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+        // The banner already reserved its full height. Keep the editor's
+        // scroll area from moving the page cursor back above the tabs.
+        let mut editor = ui.new_child(UiBuilder::new().max_rect(edit_rect));
+        editor.shrink_clip_rect(edit_rect);
+        let edit = ScrollArea::vertical()
+            .id_salt("query scroll")
+            .min_scrolled_height(edit_rect.height())
+            .auto_shrink([false, false])
+            .show(&mut editor, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.query)
+                        .min_size(vec2(0., edit_rect.height()))
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY)
+                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter))
+                        .id(id)
+                        .char_limit(input::QUERY_LIMIT)
+                        .frame(Frame::NONE)
+                        .font(font(17.))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text(
+                            egui::RichText::new(self.lookup.mode.hint(edit_rect.width()))
+                                .font(font(16.))
+                                .color(MUTED),
+                        ),
+                )
+            })
+            .inner
+            .on_hover_text("Shift+Enter for a line break");
         if self.dialog.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
             edit.request_focus();
         }
@@ -908,9 +925,7 @@ impl App {
             let pad = handwriting::Pad::new(ui.ctx(), self.query.clone());
             self.open(Dialog::Handwriting(Box::new(pad)));
         }
-        if button(ui, submit, "Search", None, Primary)
-            || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-        {
+        if button(ui, submit, "Search", None, Primary) || submit_key {
             self.search(ui.ctx());
         }
         let y = left.y + if compact { 73. } else { 166. };

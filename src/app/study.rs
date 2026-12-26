@@ -21,13 +21,17 @@ impl App {
             self.clear();
             return;
         }
-        fit(
-            ui,
-            rect(head.min + vec2(110., 0.), head.width() - 380., 38.),
-            &format!("Results for “{}”", self.searched),
+        let title = rect(head.min + vec2(110., 0.), head.width() - 380., 38.);
+        let query = self.searched.replace(['\r', '\n'], " ");
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            format!("Results for “{query}”"),
             bold(21.),
             INK,
         );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(title.width());
+        let galley = ui.painter().layout_job(job);
+        let pos = title.left_center() - vec2(0., galley.size().y / 2.);
+        ui.painter().galley(pos, galley, INK);
         if self.lookup.mode != search::Mode::Words {
             self.search_results(ui, head);
             return;

@@ -636,6 +636,27 @@ pub(super) const PASSAGES: [&str; 3] = [
 ];
 
 #[test]
+fn multiline_word_breakdown_without_punctuation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
+    let verse = "君と歩いた帰り道\n空いた心を埋めるように\n明日へ続く扉を開いて\n辛い記憶さえ光に変えて";
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    ctx.memory_mut(|m| m.request_focus(Id::unique("query")));
+    frame(&ctx, &mut app, 1180, 780, vec![Event::Paste(verse.into())]);
+    assert_eq!(app.query, verse);
+    // A partial word result should not hide the breakdown in Words mode.
+    app.searched = app.query.clone();
+    app.results = crate::reference::local_matches("光");
+    assert!(!app.results.is_empty());
+    label_position(&ctx, &mut app, "Sentence breakdown");
+    wait_for_analysis(&ctx, &mut app);
+    for line in verse.lines() {
+        label_position(&ctx, &mut app, line);
+    }
+}
+
+#[test]
 fn paste_and_analyze_multiple_paragraphs() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -650,7 +671,7 @@ fn paste_and_analyze_multiple_paragraphs() {
         780,
         vec![Event::Paste(PASSAGES.join("\n\n"))],
     );
-    assert_eq!(app.query, PASSAGES.join("  "));
+    assert_eq!(app.query, PASSAGES.join("\n\n"));
     app.search(&ctx);
     wait_for_analysis(&ctx, &mut app);
     let (range, word, reading) = app.sentence_links.vocabulary(&app.searched).last().unwrap();
@@ -905,6 +926,8 @@ fn render() {
         ("sentence_search", 1180, 780),
         ("sentence_examples", 760, 650),
         ("results", 1180, 780),
+        ("long_query", 1180, 780),
+        ("long_query_small", 760, 540),
         ("deconjugation", 1180, 780),
         ("deconjugation_small", 760, 540),
         ("detail", 1180, 780),
@@ -1080,6 +1103,12 @@ fn render() {
                 app.source = "Local results".into();
                 app.results = app.library.local("猫");
             }
+            "long_query" | "long_query_small" => {
+                app.query = "窓を開けると涼しい風が入ってきたので、読みかけの本を手に取った。".into();
+                app.searched = app.query.clone();
+                app.results.clear();
+                wait_for_analysis(&ctx, &mut app);
+            }
             "deconjugation" | "deconjugation_small" => {
                 app.searched = "取り戻せなかった".into();
                 app.query = app.searched.clone();
@@ -1098,6 +1127,12 @@ fn render() {
             }
             let mut out = render_frame(&ctx, &mut app, width, height, events);
             if frame_index == 2 {
+                if name.starts_with("long_query") {
+                    let tabs = visible_text(&out, "Sentences").unwrap();
+                    let back = visible_text(&out, "Back").unwrap();
+                    let breakdown = visible_text(&out, "Sentence breakdown").unwrap();
+                    assert!(tabs.bottom() < back.top() && back.bottom() < breakdown.top());
+                }
                 let label = match name {
                     "writing_large" => Some("5 / 5 strokes"),
                     "writing_answer" | "quiz_answer" => Some("Space or Enter"),

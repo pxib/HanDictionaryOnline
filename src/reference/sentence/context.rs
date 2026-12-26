@@ -1,6 +1,7 @@
 //! Local reading preferences for ambiguous dictionary entries.
 //! Each hint still has to match an attested spelling, sense and verb class.
 
+use super::Word;
 use wana_kana::IsJapaneseChar;
 
 pub(super) fn numeral(c: char) -> bool {
@@ -12,6 +13,12 @@ fn starts(text: &str, prefixes: &str) -> bool {
         .split_ascii_whitespace()
         .any(|p| text.starts_with(p))
 }
+
+fn ends(text: &str, suffixes: &str) -> bool {
+    suffixes.split_ascii_whitespace().any(|s| text.ends_with(s))
+}
+
+const GAP_OBJECTS: &str = "心を 穴を 隙間を すき間を 溝を 差を 空白を 空欄を 空所を 距離を";
 
 // A shorter noun inside a compound can suggest the wrong reading,
 // e.g. 今日の日本語の授業 and 人気のない道具.
@@ -44,6 +51,10 @@ pub(super) fn reading(text: &str, before: &str, after: &str) -> &'static str {
         "頃" if before.ends_with('時') => "ごろ",
         "何分" if !starts(after, "にも にせよ の 、") => "なんぷん",
         "彼" => "かれ",
+        // JMdict restricts the figurative "near future" sense to あす.
+        "明日" if starts(after, "へ続 へと続 につなが へつなが への希望 への扉") => {
+            "あす"
+        }
         "今日"
             if starts_with_noun(
                 after,
@@ -110,6 +121,10 @@ pub(super) fn reading(text: &str, before: &str, after: &str) -> &'static str {
 // Use the same cues for a dictionary form and its conjugations.
 pub(super) fn predicate(term: &str, before: &str, after: &str) -> &'static str {
     match term {
+        "入る" if before.ends_with("気に") => "いる",
+        "入る" if before.ends_with(['が', 'に', 'へ']) || starts(after, "きた くる 来") => {
+            "はいる"
+        }
         "注ぐ"
             if ["茶を", "酒を", "ビールを", "ワインを", "飲み物を"]
                 .iter()
@@ -118,15 +133,39 @@ pub(super) fn predicate(term: &str, before: &str, after: &str) -> &'static str {
             "つぐ"
         }
         "注ぐ" => "そそぐ",
+        // Distinguish opening something from a door opening by itself.
+        "開ける" if before.ends_with('を') => "あける",
+        "開く" if before.ends_with('を') => "ひらく",
+        "開く" if let Some(subject) = before.strip_suffix(['が', 'は', 'も']) => {
+            if ends(subject, "花 蕾 つぼみ 花びら 翼 傘 花弁") {
+                "ひらく"
+            } else {
+                "あく"
+            }
+        }
+        "埋める" if ends(before, "顔を 身を") => "うずめる",
+        "埋める"
+            if ends(before, GAP_OBJECTS)
+                || ends(before, "不足を 損を 空きを 寂しさを 骨を 宝を") =>
+        {
+            "うめる"
+        }
         "空く" if starts(after, "腹 お腹 おなか") => "すく",
-        "空く" if starts(after, "カップ 席 部屋 時間") => "あく",
+        "空く" if starts(after, "カップ 席 部屋 時間 心 穴 隙間 すき間") => "あく",
         "空く" if nearby(before, "", "空", "腹 おなか 電車 道路 店内 時間帯") => {
             "すく"
         }
         "空く" if nearby(before, "", "空", "席 椅子 時間 予定 放課後 穴 隙間 部屋") => {
             "あく"
         }
-        "辛い" if starts(after, "仕事 経験 試験 思い 一生") => "つらい",
+        "辛い"
+            if starts(
+                after,
+                "仕事 経験 試験 思い 一生 記憶 過去 体験 現実 別れ 日々",
+            ) =>
+        {
+            "つらい"
+        }
         "辛い"
             if nearby(
                 before,
@@ -142,7 +181,7 @@ pub(super) fn predicate(term: &str, before: &str, after: &str) -> &'static str {
                 before,
                 after,
                 "辛",
-                "仕事 別れ 経験 試験 練習 生活 人生 時差 一生 思い 気持ち 悲し 痛 病 ハード",
+                "仕事 別れ 経験 試験 練習 生活 人生 時差 一生 思い 気持ち 悲し 痛 病 ハード 記憶 過去 体験 現実 日々",
             ) =>
         {
             "つらい"
@@ -154,6 +193,35 @@ pub(super) fn predicate(term: &str, before: &str, after: &str) -> &'static str {
             "ぶんべつ"
         }
         _ => "",
+    }
+}
+
+// The breakdown displays only the first gloss. Promote an existing JMdict
+// sense when the surrounding phrase distinguishes it, keeping all alternatives.
+pub(super) fn prioritize_gloss(word: &mut Word, before: &str, after: &str) {
+    let cue = match (word.term.as_str(), word.reading.as_str()) {
+        ("と", "と")
+            if starts(after, "歩 一緒 行っ 出かけ 遊 会っ 旅し")
+                && ends(before, "君 彼 彼女 友達 友人 家族 仲間 母 父") =>
+        {
+            "together with"
+        }
+        ("空く", "あく") if starts(after, "カップ 心") => "to be empty",
+        ("空く", "あく") if starts(after, "席 部屋 時間") => "to be vacant",
+        ("空く", "すく")
+            if starts(after, "腹 お腹 おなか") || nearby(before, "", "空", "腹 おなか") =>
+        {
+            "hungry"
+        }
+        ("埋める", "うめる") if ends(before, GAP_OBJECTS) => "a gap",
+        _ => return,
+    };
+    if let Some(index) = word
+        .meanings
+        .iter()
+        .position(|meaning| meaning.contains(cue))
+    {
+        word.meanings[..=index].rotate_right(1);
     }
 }
 

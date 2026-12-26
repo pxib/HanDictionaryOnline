@@ -412,6 +412,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn movement_toward_the_speaker() {
+        let sentence = "窓を開けると涼しい風が入ってきたので、読みかけの本を手に取った。";
+        let words = lookup(sentence);
+        assert_eq!(
+            sentence_romaji(sentence, &words),
+            "mado o akeru to suzushii kaze ga haitte kita no de, yomikake no hon o te ni totta."
+        );
+        assert!(
+            words
+                .iter()
+                .any(|w| w.word.term == "来る" && w.reading == "きた")
+        );
+    }
+
+    #[test]
+    fn unpunctuated_verse() {
+        let lines = [
+            ("君と歩いた帰り道", "kimi to aruita kaerimichi"),
+            ("空いた心を埋めるように", "aita kokoro o umeru you ni"),
+            ("明日へ続く扉を開いて", "asu e tsuzuku tobira o hiraite"),
+            ("辛い記憶さえ光に変えて", "tsurai kioku sae hikari ni kaete"),
+        ];
+        for (line, expected) in lines {
+            assert_eq!(sentence_romaji(line, &lookup(line)), expected, "{line}");
+        }
+        // Each line should keep its readings when pasted or joined with spaces.
+        for separator in ["\n", " "] {
+            let sentence = lines.map(|(s, _)| s).join(separator);
+            let expected = lines.map(|(_, r)| r).join(separator);
+            let words = lookup(&sentence);
+            assert_eq!(sentence_romaji(&sentence, &words), expected);
+            assert_eq!(romaji_job(&sentence, &words, &[], 600., 14.).text, expected);
+            for (term, cue) in [
+                ("と", "together with"),
+                ("空く", "to be empty"),
+                ("埋める", "a gap"),
+                ("明日", "near future"),
+            ] {
+                let w = words.iter().find(|w| w.word.term == term).unwrap();
+                assert!(
+                    w.word.meanings[0].contains(cue),
+                    "{term}: {:?}",
+                    w.word.meanings
+                );
+            }
+            for (term, base, surface, ruby) in [
+                ("空く", "あく", "あいた", "あ"),
+                ("埋める", "うめる", "うめる", "う"),
+                ("明日", "あす", "あす", "あす"),
+                ("開く", "ひらく", "ひらいて", "ひら"),
+                ("辛い", "つらい", "つらい", "つら"),
+            ] {
+                let w = words.iter().find(|w| w.word.term == term).unwrap();
+                assert_eq!(w.word.reading, base, "{term}");
+                assert_eq!(w.reading, surface, "{term}");
+                assert_eq!(w.ruby[0].1, ruby, "{term}");
+            }
+        }
+    }
+
+    #[test]
     fn narrative_passages() {
         let expected = [
             concat!(
@@ -537,6 +598,17 @@ mod tests {
     fn context_changes_the_dictionary_reading() {
         let mut failures = Vec::new();
         for (term, sentence, expected) in [
+            ("開く", "ドアが開いた。店を開いた。", ["あく", "ひらく"]),
+            ("開ける", "窓を開けた。扉を開けて。", ["あける", "あける"]),
+            ("開く", "花が開いた。窓が開いている。", ["ひらく", "あく"]),
+            ("空く", "心に空いた穴。空いた腹。", ["あく", "すく"]),
+            (
+                "埋める",
+                "穴を埋めた。枕に顔を埋めた。",
+                ["うめる", "うずめる"],
+            ),
+            ("明日", "明日の朝に会う。明日への希望。", ["あした", "あす"]),
+            ("辛い", "過去が辛かった。辛い料理だ。", ["つらい", "からい"]),
             (
                 "今日",
                 "今日の日本語の授業。今日の社会。",

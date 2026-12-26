@@ -169,8 +169,12 @@ fn sentence_inflected(text: &str, before: &str, after: &str) -> Option<Word> {
     candidates.into_iter().min_by_key(|word| {
         let preferred = match word.term.as_str() {
             "行く" | "行う" => Some((word.term == "行う") == before.ends_with('を')),
+            // 開けた can also be generated as a potential form of 開く.
+            // Let the transitive verb 開ける take its own object first.
+            "開く" if text.starts_with("開け") => None,
             "為る" if word.reading == "する" => Some(true),
             "居る" if word.reading == "いる" => Some(true),
+            "来る" if word.reading == "くる" && before.ends_with(['て', 'で']) => Some(true),
             other => {
                 let hint = context::predicate(other, before, after);
                 (!hint.is_empty()).then_some(word.reading == hint)
@@ -232,6 +236,7 @@ fn candidate(text: &str, sentence: &str, before: &str, after: &str) -> Option<Ca
     // conjugation here, and for uncommon headwords such as 食べられる.
     let auxiliary = (text == "して"
         && (before.ends_with('を') || after.starts_with(['い', 'く', 'み', 'も'])))
+        || (matches!(text, "きた" | "きて" | "きました") && before.ends_with(['て', 'で']))
         || (matches!(text, "います" | "いた" | "いない" | "いました")
             && before.ends_with(['て', 'で', 'が', 'に', 'は', 'も']));
     // A ます stem can have a separate noun entry (現れ, 立ち, ...).
@@ -490,7 +495,12 @@ pub fn sentence_words(sentence: &str) -> Vec<(Range<usize>, Word)> {
     start = 0;
     while start < chars.len() {
         let step = &mut path[start];
-        if let Some(word) = step.word.take() {
+        if let Some(mut word) = step.word.take() {
+            context::prioritize_gloss(
+                &mut word,
+                &sentence[..offsets[start]],
+                &sentence[offsets[step.end]..],
+            );
             words.push((start..step.end, word));
         }
         start = step.end;
