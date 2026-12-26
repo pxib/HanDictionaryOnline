@@ -751,6 +751,10 @@ fn stroke_preview_controls_and_navigation() {
     assert!(app.dialog.is_none());
     assert_eq!(app.searched, "永");
     app.show_word(crate::reference::local_matches("猫").remove(0));
+    label_position(&ctx, &mut app, "Kana strokes");
+    click_text(&ctx, &mut app, "ね");
+    label_position(&ctx, &mut app, "Stroke order  ·  ね");
+    frame(&ctx, &mut app, 1180, 780, vec![key(Key::Escape)]);
     click_text(&ctx, &mut app, "Stroke order");
     label_position(&ctx, &mut app, "Stroke order  ·  猫");
 }

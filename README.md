@@ -34,7 +34,7 @@ Sentence breakdowns show the kana for the form you entered. For example, **学�
 
 ## Stroke order
 
-Select **Stroke order** in a kanji search result or a word page’s kanji breakdown. In **Kana chart** and **Radicals**, insert a character and use **Stroke order** above the chart. Closing the preview returns to your draft.
+On a word page, select a kana in the **Kana strokes** row below the headword to play its strokes. Each supported kana from the spelling and reading appears once. For kanji, choose **Stroke order** in the kanji breakdown or a kanji search result. In **Kana chart** and **Radicals**, insert a character and use **Stroke order** above the chart. Closing the preview returns to your draft.
 
 ![Stroke order preview for 永](assets/stroke-order.png)
 

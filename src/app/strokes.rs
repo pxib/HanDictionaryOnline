@@ -312,14 +312,20 @@ fn partial_path(path: &[Pos2], fraction: f32) -> Vec<Pos2> {
 }
 
 impl App {
-    pub(super) fn stroke_button(&mut self, ui: &mut Ui, r: Rect, ch: char) {
+    pub(super) fn open_strokes(&mut self, ch: char) {
         if let Some(paths) = stroke_order(ch) {
+            self.open(Dialog::Strokes(Preview::new(
+                ch,
+                paths(),
+                self.library.animations,
+            )));
+        }
+    }
+
+    pub(super) fn stroke_button(&mut self, ui: &mut Ui, r: Rect, ch: char) {
+        if stroke_order(ch).is_some() {
             if button(ui, r, "Stroke order", Some(Icon::Pen), Outline) {
-                self.open(Dialog::Strokes(Preview::new(
-                    ch,
-                    paths(),
-                    self.library.animations,
-                )));
+                self.open_strokes(ch);
             }
         } else {
             fit(ui, r, "No stroke preview", font(14.), MUTED);

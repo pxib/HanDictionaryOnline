@@ -468,6 +468,23 @@ impl App {
             x += w + 8.;
         }
         ui.add_space(22.);
+        let kana_tiles = stroke_kana(&word.term, kana);
+        if !kana_tiles.is_empty() {
+            let per_row = ((ui.available_width() - 118.) / 48.).floor().max(1.) as usize;
+            for (line, tiles) in kana_tiles.chunks(per_row).enumerate() {
+                let strip = row(ui, 48.);
+                if line == 0 {
+                    text(ui, strip.left_center(), "Kana strokes", bold(15.), INK);
+                }
+                for (index, &ch) in tiles.iter().enumerate() {
+                    let tile = rect(strip.min + vec2(118. + index as f32 * 48., 2.), 44., 44.);
+                    if button(ui, tile, &ch.to_string(), None, Outline) {
+                        self.open_strokes(ch);
+                    }
+                }
+            }
+            ui.add_space(16.);
+        }
         if let Some(found) = &word.inflection {
             inflection_breakdown(ui, found);
             ui.add_space(14.);
@@ -1307,6 +1324,29 @@ fn key_value(ui: &mut Ui, label: &str, value: &str) {
     text(ui, r.min + vec2(0., 15.), label, bold(14.), MUTED);
     ui.painter().galley(r.min + vec2(90., 3.), galley, INK);
 }
+
+fn stroke_kana(term: &str, reading: &str) -> Vec<char> {
+    use wana_kana::IsJapaneseChar;
+
+    let mut kana = Vec::new();
+    for ch in term.chars().chain(reading.chars()) {
+        if (ch.is_kana() || ch == 'ー')
+            && !kana.contains(&ch)
+            && strokes::stroke_order(ch).is_some()
+        {
+            kana.push(ch);
+        }
+    }
+    kana
+}
+
+#[test]
+fn kana_stroke_buttons_cover_spelling_and_reading_once() {
+    assert_eq!(stroke_kana("ガッツ", "がっつ"), ['ガ', 'ッ', 'ツ', 'が', 'っ', 'つ']);
+    assert_eq!(stroke_kana("食べる", "たべる"), ['べ', 'る', 'た']);
+    assert!(stroke_kana("食", "").is_empty());
+}
+
 pub(super) fn kanji_panel(ui: &mut Ui, ch: char, k: &Kanji) {
     let r = row(ui, 69.);
     let tile = rect(r.min, 60., 60.);
