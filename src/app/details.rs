@@ -904,20 +904,24 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             let variety = &mut columns[0];
             para(variety, "Language variety", bold(14.), MUTED);
             variety.add_space(4.);
-            dropdown(variety, "conjugation variety")
-                .selected_text(state.conjugation_variety.map_or("All", Section::name))
-                .width(variety.available_width())
-                .truncate()
-                .show_ui(variety, |ui| {
-                    ui.selectable_value(&mut state.conjugation_variety, None, "All");
+            let menu_width = variety.available_width();
+            let caption = state.conjugation_variety.map_or("All", Section::name);
+            dropdown(
+                variety,
+                "conjugation variety",
+                |combo| combo.selected_text(caption).width(menu_width).truncate(),
+                |ui| {
+                    dropdown_value(ui, &mut state.conjugation_variety, None, "All");
                     for section in Section::ALL {
-                        ui.selectable_value(
+                        dropdown_value(
+                            ui,
                             &mut state.conjugation_variety,
                             Some(section),
                             section.name(),
                         );
                     }
-                });
+                },
+            );
 
             let selected_variety = state.conjugation_variety;
             let common_groups = if selected_variety.is_none_or(|section| section == Section::Modern)
@@ -943,18 +947,20 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             let category = &mut columns[1];
             para(category, "Category", bold(14.), MUTED);
             category.add_space(4.);
-            dropdown(category, "conjugation group")
-                .selected_text(selected)
-                .width(category.available_width())
-                .truncate()
-                .show_ui(category, |ui| {
-                    ui.selectable_value(&mut state.conjugation_group, 0, "All forms");
+            let menu_width = category.available_width();
+            dropdown(
+                category,
+                "conjugation group",
+                |combo| combo.selected_text(selected).width(menu_width).truncate(),
+                |ui| {
+                    dropdown_value(ui, &mut state.conjugation_group, 0, "All forms");
                     for (group, label) in Group::OPTIONS {
                         if available & group.bit() != 0 {
-                            ui.selectable_value(&mut state.conjugation_group, group.bit(), *label);
+                            dropdown_value(ui, &mut state.conjugation_group, group.bit(), *label);
                         }
                     }
-                });
+                },
+            );
         });
     });
     changed |= previous != (state.conjugation_variety, state.conjugation_group);

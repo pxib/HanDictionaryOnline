@@ -693,14 +693,21 @@ impl App {
             )));
             ui.style_mut().override_font_id = Some(font(16.));
             ui.spacing_mut().interact_size.y = 30.;
-            dropdown(ui, "tts layers")
-                .selected_text(self.library.tts_layers.label())
-                .width((r.width() - 48.).min(370.))
-                .show_ui(ui, |ui| {
+            let caption = self.library.tts_layers.label();
+            dropdown(
+                ui,
+                "tts layers",
+                |combo| {
+                    combo
+                        .selected_text(caption)
+                        .width((r.width() - 48.).min(370.))
+                },
+                |ui| {
                     for layers in audio::TtsLayers::ALL {
-                        ui.selectable_value(&mut self.library.tts_layers, layers, layers.label());
+                        dropdown_value(ui, &mut self.library.tts_layers, layers, layers.label());
                     }
-                });
+                },
+            );
         }
         if previous != self.library.tts_layers {
             self.save();

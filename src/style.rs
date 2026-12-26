@@ -8,7 +8,59 @@ pub const LINE: Color32 = rgb(227, 226, 221);
 pub const BG: Color32 = rgb(249, 249, 246);
 pub const WHITE: Color32 = Color32::WHITE;
 pub const GREEN: Color32 = rgb(33, 119, 95);
-pub fn dropdown(ui: &mut Ui, id: &'static str) -> ComboBox<'static> {
+pub fn dropdown(
+    ui: &mut Ui,
+    id: &'static str,
+    configure: impl FnOnce(ComboBox<'static>) -> ComboBox<'static>,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let button_id = ui.make_persistent_id(IdSalt::new(id));
+    let popup_id = button_id.with("popup");
+    let open = ComboBox::is_open(ui.ctx(), button_id);
+    let motion = ui.style().animation_time > 0.;
+    let progress = if motion {
+        ui.ctx().animate_bool_with_time_and_easing(
+            button_id.with("open"),
+            open,
+            0.2,
+            emath::easing::cubic_out,
+        )
+    } else {
+        f32::from(open)
+    };
+    // ComboBox places its popup in a separate area and can flip it above the button.
+    let menu = AreaState::load(ui.ctx(), popup_id);
+    let menu_above = menu
+        .zip(ui.ctx().read_response(button_id))
+        .is_some_and(|(menu, button)| menu.rect().center().y < button.rect.center().y);
+    let rounded_top = CornerRadius {
+        nw: 7,
+        ne: 7,
+        ..Default::default()
+    };
+    let rounded_bottom = CornerRadius {
+        sw: 7,
+        se: 7,
+        ..Default::default()
+    };
+    let (button_radius, menu_radius) = if menu_above {
+        (rounded_bottom, rounded_top)
+    } else {
+        (rounded_top, rounded_bottom)
+    };
+    let hovered = ui.ctx().read_response(button_id).is_some_and(|response| {
+        response.hovered() || response.has_focus() || response.is_pointer_button_down_on()
+    });
+    let hover = if motion {
+        ui.ctx()
+            .animate_bool_with_time(button_id.with("hover"), hovered, 0.14)
+    } else {
+        f32::from(hovered)
+    };
+    let fill = WHITE
+        .lerp_to_gamma(rgb(255, 247, 243), hover)
+        .lerp_to_gamma(PALE, progress);
+    let border = rgb(211, 211, 204).lerp_to_gamma(RED, hover.max(progress));
     let style = ui.style_mut();
     style.spacing.button_padding = vec2(9., 5.);
     let visuals = &mut style.visuals;
@@ -18,11 +70,11 @@ pub fn dropdown(ui: &mut Ui, id: &'static str) -> ComboBox<'static> {
     visuals.selection.bg_fill = PALE;
     visuals.selection.stroke = Stroke::new(1., RED);
     let widgets = &mut visuals.widgets;
-    for (state, fill, border) in [
-        (&mut widgets.inactive, WHITE, rgb(211, 211, 204)),
-        (&mut widgets.hovered, rgb(255, 247, 243), RED),
-        (&mut widgets.active, PALE, RED),
-        (&mut widgets.open, PALE, RED),
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
     ] {
         state.corner_radius = 7.into();
         state.weak_bg_fill = fill;
@@ -30,18 +82,188 @@ pub fn dropdown(ui: &mut Ui, id: &'static str) -> ComboBox<'static> {
         state.fg_stroke.color = INK;
     }
 
-    ComboBox::from_id_salt(id).icon(|ui, rect, _, open| {
-        let center = rect.center();
-        let dy = if open { -2. } else { 2. };
-        ui.painter().add(Shape::line(
-            vec![
-                center + vec2(-4., -dy),
-                center + vec2(0., dy),
-                center + vec2(4., -dy),
-            ],
-            Stroke::new(1.8, RED),
-        ));
-    })
+    widgets.open.corner_radius = button_radius;
+    if !open && progress > 0. {
+        // Keep the field connected until the last slice of the menu retracts.
+        widgets.inactive = widgets.open;
+        widgets.hovered = widgets.open;
+        widgets.active = widgets.open;
+    }
+    let combo = configure(ComboBox::from_id_salt(id))
+        .popup_style(style::StyleModifier::new(move |style| {
+            let visuals = &mut style.visuals;
+            visuals.menu_corner_radius = menu_radius;
+            visuals.window_fill = WHITE;
+            visuals.window_stroke = Stroke::new(1., RED);
+            visuals.popup_shadow.offset = [0, if menu_above { -4 } else { 4 }];
+        }))
+        .icon(move |ui, rect, _, _| {
+            let center = rect.center();
+            let rotation = emath::Rot2::from_angle(std::f32::consts::PI * progress);
+            ui.painter().add(Shape::line(
+                vec![
+                    center + rotation * vec2(-4., -2.),
+                    center + rotation * vec2(0., 2.),
+                    center + rotation * vec2(4., -2.),
+                ],
+                Stroke::new(1.8, RED),
+            ));
+        });
+
+    let mut clip = Rect::EVERYTHING;
+    if progress < 1.
+        && let Some(menu) = menu
+    {
+        let r = menu.rect();
+        if menu_above {
+            clip.min.y = r.bottom() - progress * r.height();
+        } else {
+            clip.max.y = r.top() + progress * r.height();
+        }
+    }
+    let shown = combo.show_ui(ui, |ui| {
+        ui.shrink_clip_rect(clip);
+        contents(ui);
+    });
+
+    // egui removes the popup immediately on dismissal. Replay only its paint
+    // during the closing wipe so dismissed choices cannot receive input.
+    let ctx = ui.ctx();
+    let layer = LayerId::new(Order::Foreground, popup_id);
+    if motion && shown.inner.is_some() {
+        let snapshot = ctx.graphics_mut(|graphics| {
+            let list = graphics.entry(layer);
+            let snapshot = list.clone();
+            if progress < 1. {
+                let count = list.all_entries().len();
+                for i in 0..count {
+                    list.mutate_shape(layers::ShapeIdx(i), |entry| {
+                        entry.clip_rect = entry.clip_rect.intersect(clip);
+                    });
+                }
+            }
+            snapshot
+        });
+        ctx.data_mut(|data| data.insert_temp(popup_id, snapshot));
+    } else if progress > 0. && motion {
+        if let Some(list) = ctx.data(|data| data.get_temp::<layers::PaintList>(popup_id)) {
+            let painter = ctx.layer_painter(layer);
+            for entry in list.all_entries() {
+                painter
+                    .with_clip_rect(clip.intersect(entry.clip_rect))
+                    .add(entry.shape.clone());
+            }
+        }
+    } else {
+        ctx.data_mut(|data| data.remove::<layers::PaintList>(popup_id));
+    }
+}
+
+#[test]
+fn dropdown_wipes_in_and_out() {
+    let ctx = Context::default();
+    for above in [false, true] {
+        let mut popup = Id::NULL;
+        let mut frame = |time: f64, toggle: Option<bool>| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 220.))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    if above {
+                        ui.add_space(180.);
+                    }
+                    popup = ui.make_persistent_id(IdSalt::new("test")).with("popup");
+                    match toggle {
+                        Some(true) => Popup::open_id(&ctx, popup),
+                        Some(false) => Popup::close_id(&ctx, popup),
+                        None => {}
+                    }
+                    dropdown(
+                        ui,
+                        "test",
+                        |combo| combo.selected_text("One"),
+                        |ui| {
+                            dropdown_item(ui, true, "One");
+                            dropdown_item(ui, false, "Two");
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let menu = AreaState::load(&ctx, popup)
+                .map(|area| area.rect())
+                .unwrap_or(Rect::NOTHING);
+            output
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Rect(r) if r.rect.height() > 60. => {
+                        let visible = r.rect.intersect(entry.clip_rect);
+                        if visible.is_positive() {
+                            let edge = if above {
+                                visible.bottom() - menu.bottom()
+                            } else {
+                                visible.top() - menu.top()
+                            };
+                            assert!(edge.abs() < 9., "{visible:?} {menu:?}");
+                        }
+                        Some(visible.height())
+                    }
+                    _ => None,
+                })
+                .fold(0.0, f32::max)
+        };
+        frame(0., None);
+        frame(0.01, Some(true));
+        frame(0.03, None);
+        let opening = frame(0.06, None);
+        let full = frame(0.3, None);
+        let closing = frame(0.32, Some(false));
+        let closed = frame(0.6, None);
+        assert!(0. < opening && opening < full, "{opening} / {full}");
+        assert!(0. < closing && closing < full, "{closing} / {full}");
+        assert_eq!(closed, 0.);
+        set_animations(&ctx, false);
+        frame(0.7, Some(true));
+        assert_eq!(frame(0.71, None), full);
+        assert_eq!(frame(0.72, Some(false)), 0.);
+        set_animations(&ctx, true);
+    }
+}
+
+pub fn dropdown_value<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: &str) {
+    if dropdown_item(ui, *current == value, label).clicked() {
+        *current = value;
+    }
+}
+
+pub fn dropdown_item(ui: &mut Ui, selected: bool, label: &str) -> Response {
+    let face = if selected { bold(15.) } else { font(15.) };
+    let color = if selected { RED } else { INK };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), face, color);
+    let width = ui.available_width().max(galley.size().x + 40.);
+    let (r, response) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, label));
+
+    let fill = if selected {
+        hover_color(&response, PALE, rgb(252, 228, 219))
+    } else {
+        hover_color(&response, WHITE, rgb(255, 247, 243))
+    };
+    ui.painter().rect_filled(r.shrink2(vec2(0., 1.)), 6., fill);
+    if selected {
+        icon(ui, Icon::Check, r.left_center() + vec2(15., 0.), 15., RED);
+    }
+    ui.painter().galley(
+        r.left_center() + vec2(30., -galley.size().y / 2.),
+        galley,
+        color,
+    );
+    response
 }
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {

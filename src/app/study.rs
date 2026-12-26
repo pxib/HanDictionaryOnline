@@ -522,14 +522,17 @@ impl App {
             |ui| {
                 ui.style_mut().override_font_id = Some(font(16.));
                 ui.spacing_mut().interact_size.y = 34.;
-                dropdown(ui, "list exercise")
-                    .selected_text(self.skill.label())
-                    .width(211.)
-                    .show_ui(ui, |ui| {
+                let caption = self.skill.label();
+                dropdown(
+                    ui,
+                    "list exercise",
+                    |combo| combo.selected_text(caption).width(211.),
+                    |ui| {
                         for skill in Skill::BASIC.into_iter().chain(Skill::SENTENCES) {
-                            ui.selectable_value(&mut self.skill, skill, skill.label());
+                            dropdown_value(ui, &mut self.skill, skill, skill.label());
                         }
-                    });
+                    },
+                );
             },
         );
     }

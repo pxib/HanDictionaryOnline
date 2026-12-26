@@ -5,6 +5,23 @@ use crate::handwriting::Ink;
 static CURVES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/curves.bin"));
 static VARIANTS: &[(char, &str, usize)] = include!(concat!(env!("OUT_DIR"), "/variants.rs"));
 
+fn stroke_color(index: usize, colorful: bool) -> Color32 {
+    if !colorful {
+        return INK;
+    }
+    const COLORS: [Color32; 8] = [
+        rgb(43, 96, 168),
+        rgb(193, 108, 23),
+        GREEN,
+        rgb(125, 77, 168),
+        rgb(16, 128, 154),
+        rgb(174, 62, 113),
+        rgb(106, 125, 39),
+        rgb(119, 77, 56),
+    ];
+    COLORS[index % COLORS.len()]
+}
+
 fn variants(ch: char) -> &'static [(char, &'static str, usize)] {
     let start = VARIANTS.partition_point(|entry| entry.0 < ch);
     let end = VARIANTS.partition_point(|entry| entry.0 <= ch);
@@ -63,6 +80,73 @@ fn append_cubic(path: &mut Vec<Pos2>, b: Pos2, c: Pos2, d: Pos2) {
     path.push(d);
 }
 
+#[derive(Default)]
+struct Practice {
+    completed: usize,
+    trace: Vec<Pos2>,
+    retry: bool,
+    hint_start: Option<f64>,
+}
+
+fn path_length(points: &[Pos2]) -> f32 {
+    points.windows(2).map(|p| p[0].distance(p[1])).sum()
+}
+
+fn hint_fraction(target: &[Pos2], elapsed: f64) -> f32 {
+    // Cap travel at 36 KanjiVG units per second and pause before repeating.
+    let duration = (f64::from(path_length(target)) / 36.).max(1.28);
+    (elapsed.rem_euclid(duration + 0.32) / duration).min(1.) as f32
+}
+
+// Compare at equal fractions of distance so drawing speed doesn't matter.
+fn follows(trace: &[Pos2], target: &[Pos2]) -> bool {
+    let expected = path_length(target);
+    let actual = path_length(trace);
+    let tolerance = (expected * 0.35).clamp(4., 9.);
+    actual >= expected * 0.45
+        && actual <= expected * 1.65 + 2.
+        && (0..=24).all(|i| {
+            let fraction = i as f32 / 24.;
+            let a = partial_path(trace, fraction);
+            let b = partial_path(target, fraction);
+            a.last().unwrap().distance(*b.last().unwrap()) <= tolerance
+        })
+}
+
+impl Practice {
+    fn input(&mut self, ui: &mut Ui, square: Rect, target: &[Pos2]) {
+        let response = ui
+            .interact(square, Id::unique("stroke practice"), egui::Sense::drag())
+            .on_hover_cursor(egui::CursorIcon::Crosshair);
+        let local =
+            |pos: Pos2| ((square.clamp(pos) - square.min) * (109. / square.width())).to_pos2();
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.trace = vec![local(start)];
+            self.retry = false;
+        }
+        if self.trace.is_empty() {
+            return;
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            let point = local(pos);
+            if self.trace.last().unwrap().distance(point) > 0.4 {
+                self.trace.push(point);
+            }
+        }
+        if response.drag_stopped() {
+            self.hint_start = None;
+            self.retry = !follows(&self.trace, target);
+            if !self.retry {
+                self.completed += 1;
+            }
+            self.trace.clear();
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 pub(super) struct Preview {
     pub(super) return_to: Option<Box<charts::Charts>>,
     ch: char,
@@ -74,8 +158,11 @@ pub(super) struct Preview {
     playing: bool,
     looping: bool,
     guide: bool,
+    colorful: bool,
+    numbers: bool,
     speed: f32,
     last: Option<f64>,
+    practice: Option<Practice>,
 }
 
 impl Preview {
@@ -95,14 +182,20 @@ impl Preview {
             playing,
             looping: false,
             guide: true,
+            colorful: true,
+            numbers: false,
             speed: 1.,
             last: None,
+            practice: None,
         }
     }
 
     fn select_form(&mut self, label: &'static str, offset: usize) {
         self.form = label;
         self.paths = sample_paths(offset);
+        if self.practice.is_some() {
+            self.practice = Some(Practice::default());
+        }
         self.position = 0.;
         self.last = None;
     }
@@ -115,14 +208,28 @@ impl Preview {
             return;
         }
         let count = self.paths.len() as f32;
-        self.position += ((now - last) as f32).clamp(0., 0.1) * self.speed / 0.85;
-        if self.position >= count {
-            if self.looping {
-                self.position %= count;
-            } else {
-                self.position = count;
-                self.playing = false;
+        let mut remaining = ((now - last) as f32).clamp(0., 0.1) * self.speed;
+        if self.looping && self.position >= count {
+            self.position = 0.;
+        }
+        while remaining > 0. && self.position < count {
+            let index = self.position as usize;
+            // Drawing uses 80% of each interval. Limit the pen to 60 units/s at 1×.
+            let duration = (path_length(&self.paths[index]) / 48.).max(0.85);
+            let next = (index + 1) as f32;
+            let time_to_next = (next - self.position) * duration;
+            if remaining < time_to_next {
+                self.position += remaining / duration;
+                break;
             }
+            self.position = next;
+            remaining -= time_to_next;
+            if self.looping && self.position == count {
+                self.position = 0.;
+            }
+        }
+        if self.position >= count && !self.looping {
+            self.playing = false;
         }
     }
 
@@ -135,7 +242,7 @@ impl Preview {
         };
     }
 
-    fn draw(&self, ui: &Ui, square: Rect) {
+    fn draw(&mut self, ui: &Ui, square: Rect) {
         let painter = ui.painter();
         painter.rect(square, 11, BG, Stroke::new(1., LINE), StrokeKind::Inside);
         for (a, b) in [
@@ -161,23 +268,72 @@ impl Preview {
                 painter.circle_filled(map(point), pen * 0.5, color);
             }
         };
-        if self.guide {
+        if self.guide || self.practice.is_some() {
             for stroke in &self.paths {
                 path(stroke, rgb(222, 219, 210));
             }
         }
+        if let Some(practice) = &mut self.practice {
+            for stroke in &self.paths[..practice.completed] {
+                path(stroke, GREEN);
+            }
+            if let Some(target) = self.paths.get(practice.completed) {
+                path(target, rgb(238, 161, 144));
+                let start = map(target[0]);
+                painter.circle_filled(start, pen, RED);
+                painter.circle_filled(start, pen * 0.55, WHITE);
+                if practice.trace.is_empty() {
+                    let now = ui.input(|i| i.time);
+                    let start = *practice.hint_start.get_or_insert(now);
+                    let hint = partial_path(target, hint_fraction(target, now - start));
+                    painter.circle_filled(map(*hint.last().unwrap()), pen * 0.75, RED);
+                    ui.ctx().request_repaint();
+                } else {
+                    path(&practice.trace, INK);
+                }
+            }
+            return;
+        }
         let active = (self.position.ceil() as usize).saturating_sub(1);
-        for stroke in &self.paths[..active] {
-            path(stroke, INK);
+        for (index, stroke) in self.paths[..active].iter().enumerate() {
+            path(stroke, stroke_color(index, self.colorful));
         }
         let current = &self.paths[active];
-        let fraction = ((self.position - active as f32) / 0.8).min(1.);
+        // Only the pen tip fades during the lift.
+        let progress = self.position - active as f32;
+        let fraction = (progress / 0.8).min(1.);
+        let fade = egui::remap_clamp(progress, 0.8..=1., 0.0..=1.0);
         let visible = partial_path(current, fraction);
-        path(&visible, RED);
-        if fraction < 1. {
+        path(&visible, stroke_color(active, self.colorful));
+        if self.numbers {
+            let count = if self.guide {
+                self.paths.len()
+            } else {
+                active + 1
+            };
+            let mut centers = Vec::with_capacity(count);
+            for (index, stroke) in self.paths[..count].iter().enumerate() {
+                let start = map(stroke[0]);
+                let direction = (stroke[0] - stroke[1]).normalized();
+                let center = number_center(square, start, direction, &centers);
+                centers.push(center);
+                let color = stroke_color(index, self.colorful);
+                painter.line_segment([start, center], Stroke::new(1.5, color));
+                painter.circle_filled(center, 10., WHITE);
+                painter.circle_stroke(center, 10., Stroke::new(1.5, color));
+                painter.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    index + 1,
+                    bold(13.),
+                    color,
+                );
+            }
+        }
+        if fade < 1. {
             let tip = map(*visible.last().unwrap());
-            painter.circle_filled(tip, pen * 0.8, RED);
-            painter.circle_filled(tip, pen * 0.32, WHITE);
+            painter.circle_filled(tip, pen * 0.8, RED.gamma_multiply(1. - fade));
+            painter.circle_filled(tip, pen * 0.32, WHITE.gamma_multiply(1. - fade));
         }
     }
 
@@ -186,6 +342,52 @@ impl Preview {
         let w = area.width();
         let count = self.paths.len() as f32;
         let at = |y, height| rect(p + vec2(0., y), w, height);
+        if let Some(practice) = &mut self.practice {
+            let done = practice.completed == self.paths.len();
+            let title = if done {
+                "Well done!".to_owned()
+            } else {
+                format!("Stroke {} of {}", practice.completed + 1, self.paths.len())
+            };
+            text(ui, at(0., 28.).left_center(), &title, bold(19.), INK);
+            let hint = if done {
+                "All strokes complete."
+            } else if practice.retry {
+                "Try again from the red ring."
+            } else {
+                "Start at the red ring."
+            };
+            fit(
+                ui,
+                at(44., 26.),
+                hint,
+                bold(16.),
+                if practice.retry { RED } else { GREEN },
+            );
+            if !done {
+                fit(
+                    ui,
+                    at(73., 25.),
+                    "Trace in the dot’s direction.",
+                    font(15.),
+                    INK,
+                );
+                fit(ui, at(100., 25.), "Lift after each stroke.", font(15.), INK);
+            }
+            if button(
+                ui,
+                at(165., 40.),
+                if done { "Practice again" } else { "Start over" },
+                Some(Icon::History),
+                Primary,
+            ) {
+                *practice = Practice::default();
+            }
+            if button(ui, at(225., 40.), "Back to playback", None, Outline) {
+                self.practice = None;
+            }
+            return;
+        }
         let timeline = at(33., 28.);
         let scrub = ui
             .interact(
@@ -297,25 +499,66 @@ impl Preview {
                 self.speed = speed;
             }
         }
-        for (x, label, value) in [
-            (0., "Guide", &mut self.guide),
-            ((w + 8.) / 2., "Loop", &mut self.looping),
-        ] {
-            if button(
-                ui,
-                rect(p + vec2(x, 239.), (w - 8.) / 2., 32.),
-                label,
-                (*value).then_some(Icon::Check),
-                Outline,
-            ) {
-                *value = !*value;
-            }
+        let width = (w - 8.) / 2.;
+        let mut options = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect(p + vec2(0., 239.), width, 32.))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        options.spacing_mut().interact_size.y = 32.;
+        options.style_mut().override_font_id = Some(font(15.));
+        dropdown(
+            &mut options,
+            "stroke options",
+            |combo| {
+                combo
+                    .width(width)
+                    .selected_text("Options")
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            },
+            |ui| {
+                if dropdown_item(ui, self.guide, "Guide").clicked() {
+                    self.guide = !self.guide;
+                }
+                if dropdown_item(ui, self.colorful, "Different colors").clicked() {
+                    self.colorful = !self.colorful;
+                }
+                if dropdown_item(ui, self.numbers, "Stroke numbers").clicked() {
+                    self.numbers = !self.numbers;
+                }
+            },
+        );
+        if button(
+            ui,
+            rect(p + vec2(width + 8., 239.), width, 32.),
+            "Loop",
+            self.looping.then_some(Icon::Check),
+            Outline,
+        ) {
+            self.looping = !self.looping;
         }
     }
 }
 
+// Prefer the space behind the starting point, then try nearby angles and radii.
+fn number_center(square: Rect, start: Pos2, direction: egui::Vec2, used: &[Pos2]) -> Pos2 {
+    let bounds = square.shrink(12.);
+    for radius in [17., 31., 46.] {
+        for step in [
+            0., 1., -1., 2., -2., 3., -3., 4., -4., 5., -5., 6., -6., 7., -7., 8.,
+        ] {
+            let angle = direction.angle() + step * std::f32::consts::FRAC_PI_8;
+            let point = start + egui::Vec2::angled(angle) * radius;
+            if bounds.contains(point) && used.iter().all(|p| p.distance(point) >= 22.) {
+                return point;
+            }
+        }
+    }
+    bounds.clamp(start)
+}
+
 fn partial_path(path: &[Pos2], fraction: f32) -> Vec<Pos2> {
-    let mut left = path.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>() * fraction;
+    let mut left = path_length(path) * fraction;
     let mut points = vec![path[0]];
     for pair in path.windows(2) {
         let len = pair[0].distance(pair[1]);
@@ -397,26 +640,26 @@ impl Preview {
             );
             picker.style_mut().override_font_id = Some(font(16.));
             picker.spacing_mut().interact_size.y = 32.;
-            dropdown(&mut picker, "stroke form")
-                .width(picker.available_width())
-                .truncate()
-                .selected_text(self.form)
-                .show_ui(&mut picker, |ui| {
-                    if ui
-                        .selectable_label(self.form == "Default", "Default")
-                        .clicked()
-                    {
+            let menu_width = picker.available_width();
+            let caption = self.form;
+            dropdown(
+                &mut picker,
+                "stroke form",
+                |combo| combo.width(menu_width).truncate().selected_text(caption),
+                |ui| {
+                    if dropdown_item(ui, self.form == "Default", "Default").clicked() {
                         self.select_form(
                             "Default",
                             crate::handwriting::curve_offset(self.ch).unwrap(),
                         );
                     }
                     for &(_, label, offset) in forms {
-                        if ui.selectable_label(self.form == label, label).clicked() {
+                        if dropdown_item(ui, self.form == label, label).clicked() {
                             self.select_form(label, offset);
                         }
                     }
-                });
+                },
+            );
         }
         let close = button(
             ui,
@@ -428,8 +671,15 @@ impl Preview {
         ui.add_space(14.);
         let area = row(ui, side);
         self.advance(ui.input(|i| i.time));
-        self.controls(ui, rect(area.right_center() - vec2(250., 136.), 250., 272.));
-        self.draw(ui, rect(area.min, side, side));
+        let square = rect(area.min, side, side);
+        if let Some(practice) = &mut self.practice
+            && let Some(target) = self.paths.get(practice.completed)
+        {
+            practice.input(ui, square, target);
+        }
+        let panel = rect(area.right_center() - vec2(250., 136.), 250., 272.);
+        self.controls(ui, panel);
+        self.draw(ui, square);
         ui.add_space(12.);
         let foot = row(ui, 22.);
         text(
@@ -439,13 +689,25 @@ impl Preview {
             font(13.),
             MUTED,
         );
-        ui.painter().text(
-            foot.right_center(),
-            egui::Align2::RIGHT_CENTER,
-            "Space to play or pause   ·   ← → to step",
-            font(13.),
-            MUTED,
-        );
+        if self.practice.is_none() {
+            fit(
+                ui,
+                rect(foot.left_top() + vec2(212., 0.), foot.width() - 348., 22.),
+                "Space to play or pause   ·   ← → to step",
+                font(13.),
+                MUTED,
+            );
+            if button(
+                ui,
+                rect(foot.right_center() - vec2(125., 16.), 125., 32.),
+                "Practice",
+                Some(Icon::Pen),
+                Primary,
+            ) {
+                self.playing = false;
+                self.practice = Some(Practice::default());
+            }
+        }
         close
     }
 }
@@ -453,6 +715,40 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_numbers_fit_near_a_shared_start_at_the_edge() {
+        let square = Rect::from_min_size(Pos2::ZERO, vec2(280., 280.));
+        let start = pos2(3., 4.);
+        let mut centers = Vec::new();
+        for _ in 0..3 {
+            let center = number_center(square, start, vec2(-1., 0.), &centers);
+            assert!(square.shrink(10.).contains(center));
+            assert!(centers.iter().all(|other| center.distance(*other) >= 22.));
+            centers.push(center);
+        }
+    }
+
+    #[test]
+    fn long_stroke_hints_follow_distance_around_corners() {
+        let path = [pos2(10., 10.), pos2(82., 10.), pos2(82., 82.)];
+        assert_eq!(hint_fraction(&path, 2.), 0.5);
+        assert_eq!(hint_fraction(&path, 4.1), 1.);
+        assert_eq!(hint_fraction(&path[..2], 1.), 0.5);
+        assert_eq!(hint_fraction(&[path[0], pos2(20., 10.)], 0.64), 0.5);
+    }
+
+    #[test]
+    fn practice_checks_shape_and_direction() {
+        let target = [pos2(10., 10.), pos2(70., 10.), pos2(70., 60.)];
+        assert!(follows(
+            &[pos2(11., 11.), pos2(68., 12.), pos2(71., 57.)],
+            &target
+        ));
+        assert!(!follows(&[target[2], target[1], target[0]], &target));
+        assert!(!follows(&[target[0], target[2]], &target));
+        assert!(!follows(&target[..1], &target));
+    }
 
     #[test]
     fn stroke_variants_decode_and_reset_playback() {
@@ -531,6 +827,20 @@ mod tests {
     }
 
     #[test]
+    fn playback_slows_long_strokes_and_carries_time_across_strokes() {
+        let short = vec![pos2(5., 5.), pos2(15., 5.)];
+        let long = vec![pos2(5., 5.), pos2(101., 5.)];
+        let mut preview = Preview::new('二', vec![short, long], true);
+        preview.position = 0.9;
+        preview.advance(0.);
+        preview.advance(0.1);
+        assert!((preview.position - 1.0075).abs() < 0.001);
+        preview.speed = 2.;
+        preview.advance(0.2);
+        assert!((preview.position - 1.1075).abs() < 0.001);
+    }
+
+    #[test]
     fn steps_pause_and_playback_respects_speed_and_loop() {
         assert!(stroke_order('A').is_none());
         let mut preview = Preview::sample();
@@ -545,15 +855,15 @@ mod tests {
         preview.speed = 2.;
         preview.playing = true;
         preview.advance(1.185);
-        assert!((preview.position - 4.2).abs() < 0.001);
-        for i in 0..5 {
+        assert!(preview.position > 4. && preview.position <= 4.201);
+        for i in 0..20 {
             preview.advance(1.285 + i as f64 / 10.);
         }
         assert_eq!(preview.position, 5.);
         assert!(!preview.playing);
         preview.playing = true;
         preview.looping = true;
-        preview.advance(1.785);
+        preview.advance(3.285);
         assert!(preview.position < 1. && preview.playing);
     }
 

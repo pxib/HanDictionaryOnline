@@ -737,6 +737,57 @@ fn stroke_preview_switches_forms() {
 }
 
 #[test]
+fn stroke_practice_guides_drawing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    app.open_strokes('一');
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Practice");
+    label_position(&ctx, &mut app, "Start at the red ring.");
+    let pad = ctx
+        .read_response(Id::unique("stroke practice"))
+        .unwrap()
+        .rect;
+    let left = pad.left_center() + vec2(45., 0.);
+    let right = pad.right_center() - vec2(45., 0.);
+    for (start, end) in [(right, left), (left, right)] {
+        for (pos, pressed) in [(start, true), (end, false)] {
+            frame(
+                &ctx,
+                &mut app,
+                1180,
+                780,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        label_position(
+            &ctx,
+            &mut app,
+            if start == right {
+                "Try again from the red ring."
+            } else {
+                "Well done!"
+            },
+        );
+    }
+    click_text(&ctx, &mut app, "Practice again");
+    label_position(&ctx, &mut app, "Start at the red ring.");
+    click_text(&ctx, &mut app, "Back to playback");
+    label_position(&ctx, &mut app, "Play");
+}
+
+#[test]
 fn stroke_preview_controls_and_navigation() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -750,6 +801,11 @@ fn stroke_preview_controls_and_navigation() {
     click_text(&ctx, &mut app, "Play");
     click_text(&ctx, &mut app, "Pause");
     click_text(&ctx, &mut app, "2×");
+    click_text(&ctx, &mut app, "Options");
+    click_text(&ctx, &mut app, "Stroke numbers");
+    click_text(&ctx, &mut app, "Different colors");
+    click_text(&ctx, &mut app, "Guide");
+    click_text(&ctx, &mut app, "Options");
     click_text(&ctx, &mut app, "Loop");
     let timeline = ctx.read_response(Id::unique("stroke timeline")).unwrap().rect;
     click(&ctx, &mut app, timeline.center().x, timeline.center().y);

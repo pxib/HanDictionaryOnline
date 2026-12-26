@@ -22,6 +22,8 @@ fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
         return Vec::new();
     }
     let reading = if surface == word.term
+        || (word.reading == "ありがとうございました"
+            && matches!(surface, "有難う御座いました" | "ありがとう御座いました"))
         || (surface.contains(|ch: char| ch.is_ascii_digit())
             && dictionary::normalize(surface) == dictionary::normalize(&word.term))
     {
@@ -115,10 +117,11 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
         }
     }
     if word.inflection.is_some()
-        && surface.ends_with("ないでください")
+        && let Some(stem) = surface.strip_suffix("ください").or_else(|| surface.strip_suffix("下さい"))
+        && stem.ends_with(['て', 'で'])
         && let Some(base) = reading.strip_suffix("ください")
     {
-        return format!("{} kudasai", base.to_romaji());
+        return format!("{} kudasai", crate::reference::segmented_romaji(stem, base));
     }
     // The dictionary also lists complete copula/question combinations.
     if let Some(particle @ ('か' | 'ね' | 'よ')) = surface.chars().last()
@@ -171,8 +174,78 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
     crate::reference::segmented_romaji(surface, reading)
 }
 
-fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<usize>)> {
+fn integer_romaji(digits: &str) -> String {
+    let mut parts = Vec::new();
+    for (group, chunk) in digits.as_bytes().rchunks(4).enumerate() {
+        let mut value = String::new();
+        for (place, &digit) in chunk.iter().rev().enumerate().rev() {
+            let number = ["", "ichi", "ni", "san", "yon", "go", "roku", "nana", "hachi", "kyuu"]
+                [(digit - b'0') as usize];
+            if digit != b'0' && !value.is_empty() {
+                value.push(' ');
+            }
+            match (place, digit) {
+                (_, b'0') => continue,
+                (2, b'3') => value.push_str("sanbyaku"),
+                (2, b'6') => value.push_str("roppyaku"),
+                (2, b'8') => value.push_str("happyaku"),
+                (3, b'3') => value.push_str("sanzen"),
+                (3, b'8') => value.push_str("hassen"),
+                _ => {
+                    if place == 0 || digit != b'1' {
+                        value.push_str(number);
+                    }
+                    value.push_str(["", "juu", "hyaku", "sen"][place]);
+                }
+            }
+        }
+        if !value.is_empty() {
+            value.push_str(["", "man", "oku", "chou"][group]);
+            parts.push(value);
+        }
+    }
+    if parts.is_empty() {
+        return "zero".into();
+    }
+    parts.reverse();
+    parts.join(" ")
+}
+
+fn gap_romaji(gap: &str) -> String {
     use wana_kana::ConvertJapanese;
+    let mut result = String::new();
+    let mut rest = gap;
+    let digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    // Keep decimal fractions, grouped digits, dates and identifiers intact.
+    let attached = |first: Option<char>, second: Option<char>| match first {
+        Some('.' | ',' | '．' | '，' | '-' | ':' | '：' | '/') => second.is_some_and(digit),
+        Some(c) => c.is_ascii_alphabetic() || c == '_',
+        None => false,
+    };
+    while let Some(index) = rest.find(digit) {
+        let (before, tail) = rest.split_at(index);
+        result.push_str(&before.to_romaji());
+        let end = tail.find(|c: char| !digit(c)).unwrap_or(tail.len());
+        let (raw, after) = tail.split_at(end);
+        let digits = dictionary::normalize(raw);
+        let mut left = gap[..gap.len() - tail.len()].chars().rev();
+        let mut right = after.chars();
+        if digits.len() <= 16
+            && (digits.len() == 1 || !digits.starts_with('0'))
+            && !attached(left.next(), left.next())
+            && !attached(right.next(), right.next())
+        {
+            result.push_str(&integer_romaji(&digits));
+        } else {
+            result.push_str(raw);
+        }
+        rest = after;
+    }
+    result.push_str(&rest.to_romaji());
+    result
+}
+
+fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<usize>)> {
 
     let chars: Vec<_> = sentence.chars().collect();
     let mut cursor = 0;
@@ -180,22 +253,24 @@ fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<us
     for word in words {
         if cursor < word.range.start {
             let gap: String = chars[cursor..word.range.start].iter().collect();
-            parts.push((gap.to_romaji(), cursor..word.range.start));
+            parts.push((gap_romaji(&gap), cursor..word.range.start));
         }
         parts.push((word.roman.clone(), word.range.clone()));
         cursor = word.range.end;
     }
     if cursor < chars.len() {
         let gap: String = chars[cursor..].iter().collect();
-        parts.push((gap.to_romaji(), cursor..chars.len()));
+        parts.push((gap_romaji(&gap), cursor..chars.len()));
     }
     parts
 }
 
 fn romaji_needs_space(previous: &str, value: &str) -> bool {
-    previous.ends_with(|c: char| !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（'))
+    previous.ends_with(|c: char| {
+        !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（' | '‘' | '“')
+    })
         && value.starts_with(|c: char| {
-            c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（')
+            c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（' | '‘' | '“')
         })
 }
 
@@ -291,6 +366,100 @@ fn focus_ranges(sentence: &str, words: Option<&Words>, focus: &Word) -> Vec<Rang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_numbers() {
+        if !crate::reference::available() {
+            return;
+        }
+        for (sentence, expected) in [
+            ("0", "zero"),
+            ("７", "nana"),
+            ("答えは42です。", "kotae wa yonjuu ni desu."),
+            ("３６８０", "sanzen roppyaku hachijuu"),
+            ("8300", "hassen sanbyaku"),
+            ("10001", "ichiman ichi"),
+            ("3時です。", "sanji desu."),
+            ("007", "007"),
+            ("A42", "A42"),
+            ("3.14", "3.14"),
+        ] {
+            assert_eq!(sentence_romaji(sentence, &lookup(sentence)), expected, "{sentence}");
+        }
+    }
+
+    #[test]
+    fn quoted_katakana_name() {
+        if !crate::reference::available() {
+            return;
+        }
+        let sentence = "「みんなひと休みしようぜ」とジョンは言った。";
+        let words = lookup(sentence);
+        assert_eq!(
+            sentence_romaji(sentence, &words),
+            "‘minna hitoyasumi shiyou ze’ to jon wa itta."
+        );
+    }
+
+    #[test]
+    fn romaji_suru_constructions() {
+        if !crate::reference::available() {
+            return;
+        }
+        let sentence = "異論がなければここで会を閉じることにしよう。";
+        assert_eq!(
+            sentence_romaji(sentence, &lookup(sentence)),
+            "iron ga nakereba koko de kai o tojiru koto ni shiyou."
+        );
+        for (prefix, roman) in [("ことに", "koto ni"), ("ように", "you ni")] {
+            for (ending, expected) in [
+                ("する", "suru"),
+                ("した", "shita"),
+                ("しない", "shinai"),
+                ("しなかった", "shinakatta"),
+                ("します", "shimasu"),
+                ("しました", "shimashita"),
+                ("しません", "shimasen"),
+                ("しませんでした", "shimasen deshita"),
+                ("しよう", "shiyou"),
+                ("しましょう", "shimashou"),
+            ] {
+                let sentence = format!("閉じる{prefix}{ending}。");
+                assert_eq!(
+                    sentence_romaji(&sentence, &lookup(&sentence)),
+                    format!("tojiru {roman} {expected}."),
+                    "{sentence}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compound_and_request_spacing() {
+        if !crate::reference::available() {
+            return;
+        }
+        let sentence = "実家を守ってくれて有難う御座います。新型コロナウイルスに感染しないよう気をつけて下さい。";
+        let words = lookup(sentence);
+        assert_eq!(
+            sentence_romaji(sentence, &words),
+            "jikka o mamotte kurete arigatou gozaimasu. shingata korona uirusu ni kansen shinai you ki o tsukete kudasai."
+        );
+    }
+
+    #[test]
+    fn polite_thanks_links() {
+        if !crate::reference::available() {
+            return;
+        }
+        let words = lookup("チョコレートを有難う御座いました。");
+        let thanks = words.iter().find(|word| word.range == (7..16)).unwrap();
+        assert_eq!(thanks.reading, "ありがとうございました");
+        assert_eq!(
+            thanks.ruby,
+            vec![(7..9, "ありがと".into()), (10..12, "ござ".into())]
+        );
+    }
 
     #[test]
     fn contextual_readings_and_particle_boundaries() {
@@ -622,6 +791,10 @@ mod tests {
             ("はいる。", "hairu."),
             ("にる。", "niru."),
             ("本当にありがとう。", "hontou ni arigatou."),
+            (
+                "ありがとう。また、次の日にくるようにします。",
+                "arigatou. mata, tsugi no hi ni kuru you ni shimasu.",
+            ),
         ] {
             let words = lookup(sentence);
             let job = romaji_job(sentence, &words, &[], 600., 14.);

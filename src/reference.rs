@@ -262,6 +262,64 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
     if !available() || !(3..=24).contains(&count) || !term.chars().all(|c| c.is_japanese()) {
         return reading.to_romaji();
     }
+    // Polite greetings can mix kanji and kana across the word boundary.
+    if matches!(reading, "ありがとうございます" | "ありがとうございました") {
+        let (thanks, ending) = reading.split_at("ありがとう".len());
+        return format!("{} {}", thanks.to_romaji(), ending.to_romaji());
+    }
+    // A katakana loanword can be part of a longer dictionary headword.
+    // Verify both readings before splitting at the change of script.
+    if term.starts_with(|c: char| c.is_kanji())
+        && let Some(index) = term.find(|c: char| c.is_katakana())
+        && let (base, loan) = term.split_at(index)
+        && loan.chars().all(|c| c.is_katakana() || c == 'ー')
+        && let Some(sound) = reading.to_hiragana().strip_suffix(&loan.to_hiragana())
+        && local_matches(base).iter().any(|word| word.reading == sound)
+    {
+        return format!("{} {}", segmented_romaji(base, sound), segmented_romaji(loan, loan));
+    }
+    if let Some(base) = term.strip_suffix("ウイルス")
+        && !base.is_empty()
+        && let Some(sound) = reading.to_hiragana().strip_suffix("ういるす")
+        && local_matches(base).iter().any(|word| word.reading.to_hiragana() == sound)
+    {
+        return format!("{} uirusu", segmented_romaji(base, sound));
+    }
+    // These constructions can be linked as one entry even when する is inflected.
+    for (kana, kanji, roman) in [("ように", "様に", "you"), ("ことに", "事に", "koto")] {
+        if let Some((base, verb)) = term.rsplit_once(kana).or_else(|| term.rsplit_once(kanji))
+            && let Some((sound, ending)) = reading.rsplit_once(kana)
+            && ending == verb
+            && conjugation::forms("する", Class::Suru.bit())
+                .iter()
+                .any(|form| form.variants.iter().any(|variant| variant == verb))
+        {
+            let mut parts = Vec::new();
+            if !base.is_empty() {
+                parts.push(segmented_romaji(base, sound));
+            }
+            let ending = if verb == "しませんでした" {
+                "shimasen deshita".to_owned()
+            } else {
+                verb.to_romaji()
+            };
+            parts.push(format!("{roman} ni {ending}"));
+            return parts.join(" ");
+        }
+    }
+    // Keep the object particle audible even when the inflected verb is
+    // written entirely in kana and has no standalone dictionary entry.
+    if let Some((object, verb)) = term.split_once('を')
+        && !verb.is_empty()
+        && let Some((noun, sound)) = reading.split_once('を')
+        && local_matches(object).iter().any(|word| word.reading == noun)
+    {
+        return format!(
+            "{} o {}",
+            segmented_romaji(object, noun),
+            segmented_romaji(verb, sound)
+        );
+    }
     // Expressions beginning with a written particle before a kanji verb
     // (に対する, に関する, による in kanji) also occur as headwords.
     let mut chars = term.chars();
@@ -812,6 +870,15 @@ fn sentence_inflected(text: &str, before: &str) -> Option<Word> {
 
 fn sentence_candidate(text: &str, sentence: &str, before: &str, after: &str) -> Option<Word> {
     use wana_kana::IsJapaneseChar;
+    // JMdict lists the past expression with ございました written in kana.
+    if matches!(text, "有難う御座いました" | "ありがとう御座いました") {
+        return sentence_exact("ありがとうございました", sentence, before, after);
+    }
+    // In ませんでした the past copula belongs together, even when the
+    // preceding expression has already consumed the negative ending.
+    if text == "でした" && before.ends_with("ません") {
+        return sentence_exact("です", sentence, before, after);
+    }
     // して and います have unrelated dictionary homophones. Resolve verb
     // constructions the same way whether or not an auxiliary was split off.
     let auxiliary = (text == "して"
@@ -979,6 +1046,10 @@ pub fn sentence_words(sentence: &str) -> Vec<(std::ops::Range<usize>, Word)> {
         for length in (1..=count).rev() {
             let text = &sentence[offsets[start]..offsets[start + length]];
             let after = &sentence[offsets[start + length]..];
+            // Keep the quotation particle separate from a following name.
+            if length > 1 && chars[start] == 'と' && before.ends_with(['」', '』']) {
+                continue;
+            }
             // These combinations contain a separate topic particle even when
             // the dictionary also lists the whole expression.
             if matches!(
@@ -1026,6 +1097,7 @@ pub fn sentence_words(sentence: &str) -> Vec<(std::ops::Range<usize>, Word)> {
                 // a following word (e.g. がよく as 我欲). Prefer a common verb,
                 // adjective or adverb after a particle in context.
                 if length > 1
+                    && !(text == "でした" && before.ends_with("ません"))
                     && matches!(
                         chars[start],
                         'に' | 'が' | 'を' | 'へ' | 'で' | 'と' | 'は' | 'も'
