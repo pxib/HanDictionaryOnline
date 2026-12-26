@@ -693,7 +693,7 @@ impl App {
             )));
             ui.style_mut().override_font_id = Some(font(16.));
             ui.spacing_mut().interact_size.y = 30.;
-            egui::ComboBox::from_id_salt("tts layers")
+            dropdown(ui, "tts layers")
                 .selected_text(self.library.tts_layers.label())
                 .width((r.width() - 48.).min(370.))
                 .show_ui(ui, |ui| {

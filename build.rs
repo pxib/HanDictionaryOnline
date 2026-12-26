@@ -17,6 +17,7 @@ fn main() {
     build_pitch(out);
     build_kanji(out);
     build_templates(out);
+    println!("cargo:rerun-if-changed=assets/stroke-variants.json.gz");
     build_preview_curves(out);
 
     // Match the full banner's 222 logical pixels at normal and high DPI.
@@ -82,24 +83,42 @@ fn build_templates(out: &Path) {
     fs::write(out.join("strokes.bin"), data).unwrap();
 }
 
+type Curves = Vec<Vec<[i16; 2]>>;
+
+fn encode_curves(data: &mut Vec<u8>, strokes: Curves) {
+    assert!(!strokes.is_empty());
+    data.push(u8::try_from(strokes.len()).unwrap());
+    for stroke in strokes {
+        // One initial point followed by two controls and an endpoint per cubic.
+        assert!(stroke.len() >= 4 && stroke.len() % 3 == 1);
+        data.push(u8::try_from(stroke.len() / 3).unwrap());
+        data.extend(stroke.into_iter().flatten().flat_map(i16::to_le_bytes));
+    }
+}
+
 fn build_preview_curves(out: &Path) {
     let source = fs::File::open("assets/stroke-curves.json.gz").unwrap();
-    let entries: BTreeMap<char, Vec<Vec<[i16; 2]>>> =
-        serde_json::from_reader(GzDecoder::new(source)).unwrap();
+    let entries: BTreeMap<char, Curves> = serde_json::from_reader(GzDecoder::new(source)).unwrap();
     let mut index = Vec::new();
     let mut data = Vec::new();
     for (ch, strokes) in entries {
         index.extend((ch as u32).to_le_bytes());
         index.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
-        assert!(!strokes.is_empty());
-        data.push(u8::try_from(strokes.len()).unwrap());
-        for stroke in strokes {
-            // One initial point followed by two controls and an endpoint per cubic.
-            assert!(stroke.len() >= 4 && stroke.len() % 3 == 1);
-            data.push(u8::try_from(stroke.len() / 3).unwrap());
-            data.extend(stroke.into_iter().flatten().flat_map(i16::to_le_bytes));
+        encode_curves(&mut data, strokes);
+    }
+
+    let source = fs::File::open("assets/stroke-variants.json.gz").unwrap();
+    let variants: BTreeMap<char, BTreeMap<String, Curves>> =
+        serde_json::from_reader(GzDecoder::new(source)).unwrap();
+    let mut forms = String::from("&[");
+    for (ch, alternatives) in variants {
+        for (label, strokes) in alternatives {
+            forms.push_str(&format!("({ch:?}, {label:?}, {}),", data.len()));
+            encode_curves(&mut data, strokes);
         }
     }
+    forms.push_str("]");
+    fs::write(out.join("variants.rs"), forms).unwrap();
     fs::write(out.join("curves.index"), index).unwrap();
     fs::write(out.join("curves.bin"), data).unwrap();
 }

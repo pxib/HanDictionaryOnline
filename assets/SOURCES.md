@@ -14,7 +14,9 @@ The stroke templates in `handwriting.json.gz` are adapted from [KanjiVG](https:/
 
 The stroke player uses `stroke-curves.json.gz`, adapted from the same KanjiVG release under CC BY-SA 3.0. It preserves the cubic Bézier control points for those characters to 0.01 units on the original 109-unit grid. The player samples the curves when the preview opens and uses the same points for the guide and the animated line.
 
-To rebuild, download [kanjivg-20260714.xml.gz](https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714.xml.gz) into `target`, run `py -3 tools/build_handwriting.py`, then rebuild Kotoba.
+The optional forms in `stroke-variants.json.gz` use the same curve conversion and CC BY-SA 3.0 attribution above. The converter retains KanjiVG filename suffixes for 4,959 variants of 4,076 supported characters and omits SVG styling and stroke numbers.
+
+To rebuild, download [kanjivg-20260714.xml.gz](https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714.xml.gz) and [kanjivg-20260714-all.zip](https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714-all.zip) into `target`, run `py -3 tools/build_handwriting.py`, then rebuild Kotoba.
 
 ### Shared neural model
 

@@ -3,37 +3,46 @@ use super::*;
 use crate::handwriting::Ink;
 
 static CURVES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/curves.bin"));
+static VARIANTS: &[(char, &str, usize)] = include!(concat!(env!("OUT_DIR"), "/variants.rs"));
+
+fn variants(ch: char) -> &'static [(char, &'static str, usize)] {
+    let start = VARIANTS.partition_point(|entry| entry.0 < ch);
+    let end = VARIANTS.partition_point(|entry| entry.0 <= ch);
+    &VARIANTS[start..end]
+}
 
 /// Only sample a character when its preview opens. The guide and moving
 /// pen share the same samples, including the original joins between cubics.
 pub(super) fn stroke_order(ch: char) -> Option<impl FnOnce() -> Ink> {
     let offset = crate::handwriting::curve_offset(ch)?;
-    Some(move || {
-        let mut data = &CURVES[offset + 1..];
-        let mut paths = Vec::with_capacity(CURVES[offset] as usize);
-        for _ in 0..CURVES[offset] {
-            let segments = data[0] as usize;
-            let (bytes, rest) = data[1..].split_at((1 + segments * 3) * 4);
-            data = rest;
-            let mut points = bytes.as_chunks::<4>().0.iter().map(|&[a, b, c, d]| {
-                pos2(
-                    f32::from(i16::from_le_bytes([a, b])) / 100.,
-                    f32::from(i16::from_le_bytes([c, d])) / 100.,
-                )
-            });
-            let mut path = vec![points.next().unwrap()];
-            for _ in 0..segments {
-                append_cubic(
-                    &mut path,
-                    points.next().unwrap(),
-                    points.next().unwrap(),
-                    points.next().unwrap(),
-                );
-            }
-            paths.push(path);
+    Some(move || sample_paths(offset))
+}
+
+fn sample_paths(offset: usize) -> Ink {
+    let mut data = &CURVES[offset + 1..];
+    let mut paths = Vec::with_capacity(CURVES[offset] as usize);
+    for _ in 0..CURVES[offset] {
+        let segments = data[0] as usize;
+        let (bytes, rest) = data[1..].split_at((1 + segments * 3) * 4);
+        data = rest;
+        let mut points = bytes.as_chunks::<4>().0.iter().map(|&[a, b, c, d]| {
+            pos2(
+                f32::from(i16::from_le_bytes([a, b])) / 100.,
+                f32::from(i16::from_le_bytes([c, d])) / 100.,
+            )
+        });
+        let mut path = vec![points.next().unwrap()];
+        for _ in 0..segments {
+            append_cubic(
+                &mut path,
+                points.next().unwrap(),
+                points.next().unwrap(),
+                points.next().unwrap(),
+            );
         }
-        paths
-    })
+        paths.push(path);
+    }
+    paths
 }
 
 fn append_cubic(path: &mut Vec<Pos2>, b: Pos2, c: Pos2, d: Pos2) {
@@ -57,6 +66,7 @@ fn append_cubic(path: &mut Vec<Pos2>, b: Pos2, c: Pos2, d: Pos2) {
 pub(super) struct Preview {
     pub(super) return_to: Option<Box<charts::Charts>>,
     ch: char,
+    form: &'static str,
     paths: Ink,
     // The integer part counts completed strokes, the fraction follows the
     // distance travelled on the next path, including a brief pen lift.
@@ -79,6 +89,7 @@ impl Preview {
         Self {
             return_to: None,
             ch,
+            form: "Default",
             paths,
             position: 0.,
             playing,
@@ -87,6 +98,13 @@ impl Preview {
             speed: 1.,
             last: None,
         }
+    }
+
+    fn select_form(&mut self, label: &'static str, offset: usize) {
+        self.form = label;
+        self.paths = sample_paths(offset);
+        self.position = 0.;
+        self.last = None;
     }
 
     fn advance(&mut self, now: f64) {
@@ -368,6 +386,38 @@ impl Preview {
             bold(23.),
             INK,
         );
+        let forms = variants(self.ch);
+        if !forms.is_empty() {
+            let label = head.right_center() - vec2(250., 0.);
+            text(ui, label, "Form", bold(14.), MUTED);
+            let mut picker = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect(label + vec2(46., -16.), 148., 32.))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            picker.style_mut().override_font_id = Some(font(16.));
+            picker.spacing_mut().interact_size.y = 32.;
+            dropdown(&mut picker, "stroke form")
+                .width(picker.available_width())
+                .truncate()
+                .selected_text(self.form)
+                .show_ui(&mut picker, |ui| {
+                    if ui
+                        .selectable_label(self.form == "Default", "Default")
+                        .clicked()
+                    {
+                        self.select_form(
+                            "Default",
+                            crate::handwriting::curve_offset(self.ch).unwrap(),
+                        );
+                    }
+                    for &(_, label, offset) in forms {
+                        if ui.selectable_label(self.form == label, label).clicked() {
+                            self.select_form(label, offset);
+                        }
+                    }
+                });
+        }
         let close = button(
             ui,
             rect(head.right_top() - vec2(36., 0.), 36., 36.),
@@ -403,6 +453,28 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_variants_decode_and_reset_playback() {
+        for &(ch, label, offset) in VARIANTS {
+            assert!(stroke_order(ch).is_some(), "{ch}");
+            let paths = sample_paths(offset);
+            assert!(
+                !paths.is_empty() && paths.iter().all(|p| p.len() >= 2),
+                "{ch} {label}"
+            );
+        }
+        let mut preview = Preview::new('主', stroke_order('主').unwrap()(), false);
+        let original = preview.paths.clone();
+        preview.position = 3.;
+        let &(_, label, offset) = variants('主').iter().find(|v| v.1 == "VtLst").unwrap();
+        preview.select_form(label, offset);
+        assert_ne!(preview.paths, original);
+        assert_eq!(preview.position, 0.);
+        preview.select_form("Default", crate::handwriting::curve_offset('主').unwrap());
+        assert_eq!(preview.paths, original);
+        assert!(variants('あ').is_empty());
+    }
 
     #[test]
     fn preview_curves_keep_subpixel_precision_and_direction() {

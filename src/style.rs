@@ -8,6 +8,42 @@ pub const LINE: Color32 = rgb(227, 226, 221);
 pub const BG: Color32 = rgb(249, 249, 246);
 pub const WHITE: Color32 = Color32::WHITE;
 pub const GREEN: Color32 = rgb(33, 119, 95);
+pub fn dropdown(ui: &mut Ui, id: &'static str) -> ComboBox<'static> {
+    let style = ui.style_mut();
+    style.spacing.button_padding = vec2(9., 5.);
+    let visuals = &mut style.visuals;
+    visuals.window_fill = WHITE;
+    visuals.window_stroke = Stroke::new(1., LINE);
+    visuals.window_corner_radius = 9.into();
+    visuals.selection.bg_fill = PALE;
+    visuals.selection.stroke = Stroke::new(1., RED);
+    let widgets = &mut visuals.widgets;
+    for (state, fill, border) in [
+        (&mut widgets.inactive, WHITE, rgb(211, 211, 204)),
+        (&mut widgets.hovered, rgb(255, 247, 243), RED),
+        (&mut widgets.active, PALE, RED),
+        (&mut widgets.open, PALE, RED),
+    ] {
+        state.corner_radius = 7.into();
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::new(1., border);
+        state.fg_stroke.color = INK;
+    }
+
+    ComboBox::from_id_salt(id).icon(|ui, rect, _, open| {
+        let center = rect.center();
+        let dy = if open { -2. } else { 2. };
+        ui.painter().add(Shape::line(
+            vec![
+                center + vec2(-4., -dy),
+                center + vec2(0., dy),
+                center + vec2(4., -dy),
+            ],
+            Stroke::new(1.8, RED),
+        ));
+    })
+}
+
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }

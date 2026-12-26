@@ -5,6 +5,7 @@ import gzip
 import json
 import re
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -60,9 +61,23 @@ with gzip.open(root / "target/kanjivg-20260714.xml.gz") as source:
                 characters[chr(code)], curves[chr(code)] = zip(*paths)
             item.clear()
 
-for name, data in [("handwriting", characters), ("stroke-curves", curves)]:
+variants = {}
+with zipfile.ZipFile(root / "target/kanjivg-20260714-all.zip") as archive:
+    for name in sorted(archive.namelist()):
+        code, sep, label = Path(name).stem.partition("-")
+        if not sep or not name.startswith("kanji/") or not name.endswith(".svg"):
+            continue
+        ch = chr(int(code, 16))
+        if ch in curves:
+            svg = ET.fromstring(archive.read(name))
+            paths = [stroke(p.get("d"))[1] for p in svg.iter("{http://www.w3.org/2000/svg}path")]
+            assert paths, name
+            variants.setdefault(ch, {})[label] = paths
+
+for name, data in [("handwriting", characters), ("stroke-curves", curves),
+                   ("stroke-variants", variants)]:
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
     output = root / f"assets/{name}.json.gz"
     if not output.exists() or gzip.decompress(output.read_bytes()) != payload:
         output.write_bytes(gzip.compress(payload, mtime=0))
-print(f"{len(characters)} characters")
+print(f"{len(characters)} characters, {sum(map(len, variants.values()))} variants for {len(variants)} characters")

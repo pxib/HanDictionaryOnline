@@ -904,7 +904,7 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             let variety = &mut columns[0];
             para(variety, "Language variety", bold(14.), MUTED);
             variety.add_space(4.);
-            egui::ComboBox::from_id_salt("conjugation variety")
+            dropdown(variety, "conjugation variety")
                 .selected_text(state.conjugation_variety.map_or("All", Section::name))
                 .width(variety.available_width())
                 .truncate()
@@ -943,7 +943,7 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
             let category = &mut columns[1];
             para(category, "Category", bold(14.), MUTED);
             category.add_space(4.);
-            egui::ComboBox::from_id_salt("conjugation group")
+            dropdown(category, "conjugation group")
                 .selected_text(selected)
                 .width(category.available_width())
                 .truncate()

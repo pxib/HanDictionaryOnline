@@ -34,6 +34,8 @@ Sentence breakdowns show the kana for the form you entered. For example, **学�
 
 ## Stroke order
 
+When a kanji has alternate forms, open **Form** in the stroke player to switch between **Default** and named [KanjiVG variants](https://kanjivg.tagaini.net/variants.html) such as **Kaisho**, **VtLst**, **KaishoVtLst** and **Hyougai**. Switching restarts the preview. Forms can differ in shape, stroke order or both.
+
 On a word page, select a kana in the **Kana strokes** row below the headword to play its strokes. Each supported kana from the spelling and reading appears once. For kanji, choose **Stroke order** in the kanji breakdown or a kanji search result. In **Kana chart** and **Radicals**, insert a character and use **Stroke order** above the chart. Closing the preview returns to your draft.
 
 ![Stroke order preview for 永](assets/stroke-order.png)

@@ -719,6 +719,24 @@ fn stroke_preview_returns_to_the_kana_draft() {
 }
 
 #[test]
+fn stroke_preview_switches_forms() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
+    app.library.animations = false;
+    set_animations(&ctx, false);
+    app.open_strokes('主');
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Default");
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "VtLst");
+    click_text(&ctx, &mut app, "VtLst");
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Default");
+    label_position(&ctx, &mut app, "Stroke 1 of 5");
+}
+
+#[test]
 fn stroke_preview_controls_and_navigation() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
