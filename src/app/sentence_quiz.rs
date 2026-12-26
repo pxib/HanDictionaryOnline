@@ -4,14 +4,7 @@ use crate::{
     sentences::{Exercise, normalize},
 };
 
-pub(super) enum Action {
-    None,
-    Skip,
-    Play,
-    Grade(bool),
-    Checked(bool),
-    Open(Box<Word>),
-}
+use super::quiz_view::Action;
 
 pub(super) fn check_toggle(ui: &mut Ui, area: Rect, enabled: &mut bool) -> bool {
     ui.place(area, egui::Checkbox::new(enabled, egui::RichText::new("Automatic check").font(font(16.))))
@@ -298,7 +291,9 @@ pub(super) fn show(
                         } else {
                             Outline
                         },
-                    ) || keyboard && ui.input(|i| i.key_pressed(Key::Space)))
+                    ) || q.pick.is_none()
+                        && keyboard
+                        && super::quiz_view::pressed(ui, Key::Space))
                         && pending.is_none()
                     {
                         action = Action::Play;
@@ -307,6 +302,8 @@ pub(super) fn show(
                         "Audio unavailable. Retry or skip without grading."
                     } else if pending.is_some() && q.playback != Playback::Waiting {
                         "Wait for playback to finish."
+                    } else if q.pick.is_some() {
+                        ""
                     } else {
                         "Space to play or replay"
                     };

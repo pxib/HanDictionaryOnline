@@ -12,6 +12,7 @@ mod details;
 mod dialogs;
 mod handwriting;
 mod input;
+mod quiz_view;
 mod search;
 mod sentence_links;
 mod sentence_quiz;
@@ -50,6 +51,14 @@ enum Dialog {
     History,
     Conjugations,
     Sentences,
+    CopyText {
+        return_to_sentences: bool,
+        is_word: bool,
+        pitch: String,
+        sentence: String,
+        translation: String,
+        romaji: String,
+    },
     Strokes(strokes::Preview),
 }
 
@@ -60,7 +69,7 @@ pub struct App {
     path: PathBuf,
     read_error: bool,
     error: Option<String>,
-    toast: Option<(String, Instant)>,
+    toasts: Vec<(String, Instant, Option<Instant>)>,
     page: Page,
     last_view: Option<Id>,
     new_results: bool,
@@ -83,13 +92,19 @@ pub struct App {
     dialog_fade: Option<dialogs::DialogFade>,
     fields: [String; 3],
     quiz: Option<Quiz>,
+    quiz_pad: Option<Box<handwriting::Writing>>,
     skill: Skill,
     filter: String,
     trail: Vec<details::WordPage>,
     next_detail_id: u64,
     sentence_links: sentence_links::SentenceLinks,
     examples: crate::sentences::Catalog,
+    dashboard_summary: Option<Box<dashboard::Summary>>,
     sentence_tab: bool,
+    last_copy: Option<(Id, Instant)>,
+    copy_selected: [bool; 4],
+    closing_sentence_copy: Option<Dialog>,
+    closing_strokes: Option<strokes::Preview>,
 }
 
 impl App {
@@ -114,7 +129,7 @@ impl App {
             featured_words: Vec::new(),
             feature: 0,
             pending_featured: None,
-            toast: None,
+            toasts: Vec::new(),
             query: String::new(),
             searched: String::new(),
             lookup: Default::default(),
@@ -129,16 +144,23 @@ impl App {
             dialog_fade: None,
             fields: Default::default(),
             quiz: None,
+            quiz_pad: None,
             skill: Skill::default(),
             filter: String::new(),
             trail: vec![],
             next_detail_id: 0,
             sentence_links: Default::default(),
             examples: Default::default(),
+            dashboard_summary: None,
             sentence_tab: false,
+            last_copy: None,
+            copy_selected: [true, false, false, false],
+            closing_sentence_copy: None,
+            closing_strokes: None,
         }
     }
     fn save(&mut self) {
+        self.dashboard_summary = None;
         if !self.read_error {
             self.error = self
                 .library
@@ -147,8 +169,57 @@ impl App {
                 .map(|e| format!("Could not save changes — {e}"));
         }
     }
+    fn copy_icon(&self, kind: &'static str, text: &str) -> Icon {
+        if let Some((id, until)) = self.last_copy
+            && id == Id::unique((kind, text))
+            && Instant::now() < until
+        {
+            return Icon::Check;
+        }
+        Icon::Copy
+    }
+
+    fn mark_copied(&mut self, ctx: &Context, kind: &'static str, text: &str) {
+        let duration = Duration::from_millis(1500);
+        self.last_copy = Some((Id::unique((kind, text)), Instant::now() + duration));
+        ctx.request_repaint_after(duration);
+    }
+
+    fn copy_word_dialog(&mut self, term: &str, reading: &str) {
+        use wana_kana::ConvertJapanese;
+        let kana = if reading.is_empty() { term } else { reading };
+        self.copy_selected = [true, false, false, false];
+        self.open(Dialog::CopyText {
+            return_to_sentences: false,
+            is_word: true,
+            sentence: term.to_owned(),
+            translation: kana.to_owned(),
+            pitch: crate::pitch::accent(term, kana)
+                .map(|accent| format!("{kana} [{accent}]"))
+                .unwrap_or_default(),
+            romaji: kana.to_romaji(),
+        });
+    }
+
+    fn copy_sentence_dialog(&mut self, sentence: &str, translation: &str) {
+        self.copy_selected = [true, false, false, false];
+        let romaji = self.sentence_links.romaji(sentence);
+        self.open(Dialog::CopyText {
+            return_to_sentences: false,
+            is_word: false,
+            pitch: String::new(),
+            sentence: sentence.to_owned(),
+            translation: translation.to_owned(),
+            romaji,
+        });
+    }
+
     fn notify(&mut self, s: impl Into<String>) {
-        self.toast = Some((s.into(), Instant::now() + Duration::from_secs(2)));
+        let now = Instant::now();
+        if let Some((_, _, replaced)) = self.toasts.last_mut() {
+            *replaced = Some(now);
+        }
+        self.toasts.push((s.into(), now + Duration::from_secs(2), None));
     }
     fn sentence_speaker(&mut self, ui: &mut Ui, area: Rect, sentence: &str) {
         if !ui.is_rect_visible(area) {
@@ -196,11 +267,14 @@ impl App {
         response.on_hover_text(label);
     }
     fn go(&mut self, page: Page) {
+        self.dashboard_summary = None;
         self.trail.clear();
         self.page = page;
         self.filter.clear();
     }
     fn open(&mut self, d: Dialog) {
+        self.closing_sentence_copy = None;
+        self.closing_strokes = None;
         self.dialog_opened_at = None;
         self.fields = Default::default();
         if let Dialog::Name(Some(i), _) = d {
@@ -397,12 +471,13 @@ impl App {
                     ui.add_space(30.);
                     return;
                 }
-                ui.add_space(28.);
+                let compact_quiz = self.page == Page::Quiz && quiz_view::compact(ui);
+                ui.add_space(if compact_quiz { 8. } else { 28. });
                 match self.page {
                     Page::Dictionary if self.searched.is_empty() => self.home(ui),
                     Page::Dictionary => self.results(ui),
                     Page::Dashboard => self.dashboard(ui),
-                    Page::Lists => self.lists(ui, false),
+                    Page::Lists => self.lists(ui),
                     Page::List(i) => self.list(ui, i),
                     Page::Quiz => self.quiz_page(ui),
                     Page::Settings => self.settings(ui),
@@ -410,23 +485,40 @@ impl App {
                 ui.add_space(30.);
             });
         self.show_dialogs(&ctx);
-        if let Some((msg, until)) = &self.toast {
-            let delay = until.saturating_duration_since(Instant::now());
-            if delay.is_zero() {
-                self.toast = None;
-            } else {
-                let p = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    Id::unique("toast"),
-                ));
-                let pos = screen.center_bottom() - vec2(0., 42.);
-                let galley = p.layout(msg.clone(), bold(15.), WHITE, 440.);
-                let r = Rect::from_center_size(pos, galley.size() + vec2(42., 22.));
-                p.rect_filled(r, 10, INK);
-                p.galley(r.min + vec2(21., 11.), galley, WHITE);
-                ctx.request_repaint_after(delay);
+        let now = Instant::now();
+        let slide = Duration::from_millis(500);
+        self.toasts.retain(|(msg, until, replaced)| {
+            // Freeze the slide during replacement so the incoming toast can pass over it.
+            let motion_time = replaced.unwrap_or(now);
+            let opacity = (1. - now.duration_since(motion_time).as_secs_f32() / 0.2).max(0.);
+            let elapsed = Duration::from_secs(2)
+                .saturating_sub(until.saturating_duration_since(motion_time));
+            let motion = elapsed.min(slide)
+                .saturating_sub(motion_time.saturating_duration_since(*until));
+            if opacity == 0. || (motion_time >= *until && motion.is_zero()) {
+                return false;
             }
-        }
+
+            let mut p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                Id::unique("toast"),
+            ));
+            p.set_opacity(opacity);
+            let galley = p.layout(msg.clone(), bold(15.), WHITE, 440.);
+            let size = galley.size() + vec2(42., 22.);
+            let progress = motion.as_secs_f32() / slide.as_secs_f32();
+            let offset = (42. + size.y / 2.) * (1. - progress).powi(3);
+            let pos = screen.center_bottom() + vec2(0., offset - 42.);
+            let r = Rect::from_center_size(pos, size);
+            p.rect_filled(r, 10, INK);
+            p.galley(r.min + vec2(21., 11.), galley, WHITE);
+            if motion < slide || now >= *until || replaced.is_some() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(until.duration_since(now));
+            }
+            true
+        });
     }
     fn header(&mut self, ui: &mut Ui, margin: f32) {
         let r = row(ui, 72.);
@@ -689,6 +781,15 @@ impl App {
             self.art = None;
         }
         self.art.get_or_insert_with(|| banner_texture(ctx))
+    }
+
+    pub(crate) fn banner_id(&self) -> Option<egui::TextureId> {
+        // Word details use the same texture with different geometry and backing.
+        if self.page == Page::Dictionary && self.trail.is_empty() {
+            self.art.as_ref().map(TextureHandle::id)
+        } else {
+            None
+        }
     }
 
     fn banner(&mut self, ui: &mut Ui, margin: f32) {
@@ -995,11 +1096,10 @@ impl App {
                 32.,
             ),
             "",
-            Some(Icon::Copy),
+            Some(self.copy_icon("word", &word.term)),
             Plain,
         ) {
-            primary.ctx().copy_text(word.term.clone());
-            self.notify("Word copied");
+            self.copy_word_dialog(&word.term, &word.reading);
         }
         self.add_button(primary, card.right_top() + vec2(-149., 28.), &word);
         let mut meaning_x = p.x;

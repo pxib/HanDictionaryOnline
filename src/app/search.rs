@@ -498,11 +498,10 @@ impl App {
                     ui,
                     rect(p - vec2(30., 0.), 30., 30.),
                     "",
-                    Some(Icon::Copy),
+                    Some(self.copy_icon("sentence", &example.ja)),
                     Plain,
                 ) {
-                    ui.ctx().copy_text(format!("{}\n{en}", example.ja));
-                    self.notify("Sentence copied");
+                    self.copy_sentence_dialog(&example.ja, en);
                 }
                 ui.add_space(6.);
                 para(ui, en, font(16.), INK);

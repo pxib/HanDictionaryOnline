@@ -171,6 +171,48 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
     crate::reference::segmented_romaji(surface, reading)
 }
 
+fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<usize>)> {
+    use wana_kana::ConvertJapanese;
+
+    let chars: Vec<_> = sentence.chars().collect();
+    let mut cursor = 0;
+    let mut parts = Vec::with_capacity(words.len().saturating_mul(2) + 1);
+    for word in words {
+        if cursor < word.range.start {
+            let gap: String = chars[cursor..word.range.start].iter().collect();
+            parts.push((gap.to_romaji(), cursor..word.range.start));
+        }
+        parts.push((word.roman.clone(), word.range.clone()));
+        cursor = word.range.end;
+    }
+    if cursor < chars.len() {
+        let gap: String = chars[cursor..].iter().collect();
+        parts.push((gap.to_romaji(), cursor..chars.len()));
+    }
+    parts
+}
+
+fn romaji_needs_space(previous: &str, value: &str) -> bool {
+    previous.ends_with(|c: char| !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（'))
+        && value.starts_with(|c: char| {
+            c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（')
+        })
+}
+
+fn sentence_romaji(sentence: &str, words: &[SentenceWord]) -> String {
+    let mut text = String::new();
+    for (value, _) in romaji_parts(sentence, words) {
+        if value.is_empty() {
+            continue;
+        }
+        if romaji_needs_space(&text, &value) {
+            text.push(' ');
+        }
+        text.push_str(&value);
+    }
+    text
+}
+
 fn romaji_job(
     sentence: &str,
     words: &[SentenceWord],
@@ -178,24 +220,14 @@ fn romaji_job(
     width: f32,
     size: f32,
 ) -> egui::text::LayoutJob {
-    use wana_kana::ConvertJapanese;
-
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let format = egui::TextFormat::simple(font(size), MUTED);
-    let chars: Vec<_> = sentence.chars().collect();
-    let mut cursor = 0;
-    let mut append = |value: &str, range: Range<usize>| {
+    for (value, range) in romaji_parts(sentence, words) {
         if value.is_empty() {
-            return;
+            continue;
         }
-        let needs_space = job
-            .text
-            .ends_with(|c: char| !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（'))
-            && value.starts_with(|c: char| {
-                c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（')
-            });
-        if needs_space {
+        if romaji_needs_space(&job.text, &value) {
             job.append(" ", 0., format.clone());
         }
         let mut style = format.clone();
@@ -206,19 +238,7 @@ fn romaji_job(
             style.color = RED;
             style.background = PALE;
         }
-        job.append(value, 0., style);
-    };
-    for word in words {
-        if cursor < word.range.start {
-            let gap: String = chars[cursor..word.range.start].iter().collect();
-            append(&gap.to_romaji(), cursor..word.range.start);
-        }
-        append(&word.roman, word.range.clone());
-        cursor = word.range.end;
-    }
-    if cursor < chars.len() {
-        let gap: String = chars[cursor..].iter().collect();
-        append(&gap.to_romaji(), cursor..chars.len());
+        job.append(&value, 0., style);
     }
     job
 }
@@ -325,8 +345,12 @@ mod tests {
         ] {
             let words = lookup(sentence);
             let actual = romaji_job(sentence, &words, &[], 600., 14.).text;
+            let copied = sentence_romaji(sentence, &words);
             if actual != expected {
-                failures.push(format!("{sentence} {actual} != {expected}"));
+                failures.push(format!("rendered {sentence} {actual} != {expected}"));
+            }
+            if copied != expected {
+                failures.push(format!("copied {sentence} {copied} != {expected}"));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -927,6 +951,23 @@ impl SentenceLinks {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+
+    /// Convert a sentence with the same contextual readings used by its
+    /// rendered romaji line.
+    pub(super) fn romaji(&mut self, sentence: &str) -> String {
+        self.poll();
+        if let Some(words) = self.cache.get(sentence) {
+            return sentence_romaji(sentence, words);
+        }
+
+        let words = lookup(sentence);
+        let romaji = sentence_romaji(sentence, &words);
+        if self.cache.len() >= 128 {
+            self.cache.clear();
+        }
+        self.cache.insert(sentence.to_owned(), words);
+        romaji
     }
 
     /// Start the same lookup used by the renderer without displaying the

@@ -36,7 +36,18 @@ pub(super) fn animated_modal<T>(
     progress: f32,
     content: impl FnOnce(&mut Ui) -> T,
 ) -> ModalResponse<T> {
-    let area = Modal::default_area(id).fade_in(false);
+    offset_modal(ctx, id, frame, progress, 0., content)
+}
+
+pub(super) fn offset_modal<T>(
+    ctx: &Context,
+    id: Id,
+    frame: Frame,
+    progress: f32,
+    offset: f32,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> ModalResponse<T> {
+    let area = Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, vec2(offset, 0.)).fade_in(false);
     let layer = area.layer();
     let screen = ctx.content_rect();
     let transform = centered_scale(screen.center(), dialog_scale(progress));
@@ -100,6 +111,11 @@ fn action(ui: &mut Ui, label: &str, enabled: bool) -> bool {
 impl App {
     pub(super) fn show_dialogs(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
+        // Keep the replacement queued while the outgoing frame fades away.
+        if self.library.animations && self.dialog_fade.is_some() {
+            self.paint_dialog_fade(ctx, now);
+            return;
+        }
         if let Some(d) = self.dialog.take() {
             self.dialog_fade = None;
             let started = *self.dialog_opened_at.get_or_insert(now);
@@ -120,7 +136,7 @@ impl App {
                 ctx.request_repaint();
             }
             if self.library.animations
-                && self.dialog.is_none()
+                && (self.dialog.is_none() || self.dialog_opened_at.is_none())
                 && let Some(layer) = layer
             {
                 // Preserve the final painted frame. Closing actions can remove the data
@@ -145,6 +161,10 @@ impl App {
             return;
         }
         self.dialog_opened_at = None;
+        self.paint_dialog_fade(ctx, now);
+    }
+
+    fn paint_dialog_fade(&mut self, ctx: &Context, now: f64) {
         if let Some(layer) = self.dialog_layer.take() {
             ctx.set_transform_layer(layer, TSTransform::IDENTITY);
         }
@@ -152,6 +172,9 @@ impl App {
             let opacity = 1. - animation_progress(now - fade.start);
             if !self.library.animations || opacity == 0. {
                 self.dialog_fade = None;
+                if self.dialog.is_some() {
+                    ctx.request_repaint();
+                }
                 return;
             }
             let mut shapes = fade.shapes.clone();
@@ -183,19 +206,27 @@ impl App {
 
     fn modal(&mut self, ctx: &Context, d: Dialog, progress: f32) -> Option<LayerId> {
         if let Dialog::Charts(charts) = d {
-            return Some(self.charts_dialog(ctx, charts, progress));
+            return Some(self.charts_dialog(ctx, charts, progress, None));
         }
         if let Dialog::Handwriting(pad) = d {
             return Some(self.handwriting_dialog(ctx, pad, progress));
         }
-        if let Dialog::Strokes(preview) = d {
+        if let Dialog::Strokes(mut preview) = d {
+            if charts::fits_preview(ctx) && let Some(charts) = preview.return_to.take() {
+                return Some(self.charts_dialog(ctx, *charts, progress, Some(preview)));
+            }
             return Some(self.stroke_dialog(ctx, preview, progress));
         }
         if matches!(d, Dialog::Conjugations) {
             return self.conjugation_dialog(ctx, progress);
         }
         if matches!(d, Dialog::Sentences) {
-            return self.sentences_dialog(ctx, progress);
+            return self.sentences_dialog(ctx, progress, None);
+        }
+        if matches!(d, Dialog::CopyText { return_to_sentences: true, .. })
+            && ctx.content_rect().width() >= 1228.
+        {
+            return self.sentences_dialog(ctx, progress, Some(d));
         }
         let heading = match &d {
             Dialog::Save(_) => "Add to list",
@@ -208,6 +239,8 @@ impl App {
             Dialog::Manual(_, Some(_)) => "Edit word",
             Dialog::About => "About Kotoba",
             Dialog::History => "Search history",
+            Dialog::CopyText { is_word: true, .. } => "Copy word",
+            Dialog::CopyText { .. } => "Copy sentence",
             Dialog::Conjugations
             | Dialog::Strokes(_)
             | Dialog::Sentences
@@ -221,10 +254,15 @@ impl App {
         });
         if !modal.inner && !modal.should_close() && self.dialog.is_none() {
             self.dialog = Some(d);
+        } else if self.dialog.is_none()
+            && matches!(d, Dialog::CopyText { return_to_sentences: true, .. })
+        {
+            self.open(Dialog::Sentences);
+            ctx.request_repaint();
         }
         Some(modal.response.layer_id)
     }
-    fn dialog_body(&mut self, ui: &mut Ui, d: &Dialog, heading: &str) -> bool {
+    pub(super) fn dialog_body(&mut self, ui: &mut Ui, d: &Dialog, heading: &str) -> bool {
         let mut close = false;
         let ctx = ui.ctx().clone();
         ui.set_width(420.);
@@ -247,6 +285,73 @@ impl App {
             | Dialog::Sentences
             | Dialog::Handwriting(_)
             | Dialog::Charts(_) => unreachable!(),
+            Dialog::CopyText {
+                is_word,
+                pitch,
+                sentence,
+                translation,
+                romaji,
+                ..
+            } => {
+                let options = [
+                    (if *is_word { "Word" } else { "Sentence" }, sentence.as_str()),
+                    (if *is_word { "Reading" } else { "Translation" }, translation.as_str()),
+                    ("With pitch", pitch.as_str()),
+                    ("Romaji", romaji.as_str()),
+                ];
+                let mut selected = Vec::new();
+                for (i, (label, value)) in options.into_iter().enumerate() {
+                    if value.trim().is_empty() {
+                        continue;
+                    }
+                    let r = row(ui, 46.);
+                    let response = hit(ui, r);
+                    let checked = &mut self.copy_selected[i];
+                    if response.clicked() {
+                        *checked = !*checked;
+                    }
+                    if *checked {
+                        selected.push(value);
+                    }
+                    ui.painter().rect_filled(
+                        r,
+                        8,
+                        hover_color(&response, Color32::TRANSPARENT, BG),
+                    );
+                    icon(
+                        ui,
+                        if *checked { Icon::Check } else { Icon::Copy },
+                        r.left_center() + vec2(15., 0.),
+                        17.,
+                        if *checked { RED } else { MUTED },
+                    );
+                    fit(
+                        ui,
+                        rect(r.min + vec2(37., 0.), 96., 46.),
+                        label,
+                        bold(16.),
+                        INK,
+                    );
+                    let preview = rect(r.min + vec2(140., 0.), r.width() - 140., 46.);
+                    let color = if *checked { INK } else { MUTED };
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        value.replace(['\r', '\n'], " "),
+                        font(15.),
+                        color,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(preview.width());
+                    let galley = ui.painter().layout_job(job);
+                    let pos = preview.left_center() - vec2(0., galley.size().y / 2.);
+                    ui.painter().galley(pos, galley, color);
+                    ui.add_space(4.);
+                }
+                if action(ui, "Copy", !selected.is_empty()) {
+                    ctx.copy_text(selected.join("\n"));
+                    self.mark_copied(&ctx, if *is_word { "word" } else { "sentence" }, sentence);
+                    self.notify(if *is_word { "Word copied" } else { "Sentence copied" });
+                    close = true;
+                }
+            }
             Dialog::About => {
                 ScrollArea::vertical()
                     .max_height(ctx.content_rect().height() - 200.)

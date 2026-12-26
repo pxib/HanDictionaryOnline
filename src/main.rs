@@ -8,6 +8,7 @@ mod handwriting;
 mod kanji;
 mod learning;
 mod mora;
+mod paint;
 mod pitch;
 mod quiz;
 mod reference;
@@ -15,7 +16,7 @@ mod sentences;
 mod style;
 mod tatoeba;
 
-use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+use egui_software_backend::BufferMutRef;
 use std::{
     num::NonZeroU32,
     sync::Arc,
@@ -33,33 +34,70 @@ struct Desktop {
     proxy: EventLoopProxy<Instant>,
     next: Option<Instant>,
     frame_ready: Instant,
+    interval: Duration,
     view: Option<View>,
+}
+
+fn frame_interval(millihertz: Option<u32>) -> Duration {
+    // Some display drivers report 0 or 1 Hz for an unspecified rate.
+    let rate = millihertz.filter(|&hz| hz > 1_000).unwrap_or(60_000);
+    Duration::from_secs_f64(1000. / f64::from(rate))
+}
+
+fn refresh_interval(window: &Window) -> Duration {
+    frame_interval(
+        window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz()),
+    )
+}
+
+fn next_frame(deadline: Instant, now: Instant, interval: Duration) -> Instant {
+    // Absorb small timer overruns without accumulating drift. After idle or a
+    // slow draw, start a fresh interval instead of issuing catch-up frames.
+    if now >= deadline && now - deadline <= interval / 4 {
+        deadline + interval
+    } else {
+        now + interval
+    }
+}
+
+#[test]
+fn redraw_pacing_tracks_refresh_without_timer_drift_or_catch_up() {
+    for unknown in [None, Some(0), Some(1000)] {
+        assert_eq!(frame_interval(unknown), frame_interval(Some(60_000)));
+    }
+    assert_eq!(
+        frame_interval(Some(59_940)),
+        Duration::from_nanos(16_683_350)
+    );
+    let period = frame_interval(Some(144_000));
+    assert_eq!(period, Duration::from_nanos(6_944_444));
+    let start = Instant::now();
+    let mut deadline = start;
+    for _ in 0..144 {
+        deadline = next_frame(deadline, deadline + Duration::from_micros(300), period);
+    }
+    assert_eq!(deadline, start + period * 144);
+    for now in [
+        deadline - period,
+        deadline + period,
+        deadline + Duration::from_secs(60),
+    ] {
+        assert_eq!(next_frame(deadline, now, period), now + period);
+    }
 }
 
 struct View {
     window: Arc<Window>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
-    renderer: EguiSoftwareRender,
+    painter: paint::Painter,
     input: egui_winit::State,
     app: app::App,
-    last_meshes: Vec<egui::ClippedPrimitive>,
-    last_scale: f32,
-}
-
-fn same_meshes(old: &[egui::ClippedPrimitive], new: &[egui::ClippedPrimitive]) -> bool {
-    use egui::epaint::Primitive;
-    old.len() == new.len()
-        && old.iter().zip(new).all(|(a, b)| {
-            a.clip_rect == b.clip_rect
-                && matches!(
-                    (&a.primitive, &b.primitive),
-                    (Primitive::Mesh(left), Primitive::Mesh(right)) if left == right
-                )
-        })
 }
 
 impl View {
-    fn draw(&mut self) {
+    fn draw(&mut self, interval: Duration) {
         let size = self.window.inner_size();
         let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -72,60 +110,30 @@ impl View {
         let Ok(mut pixels) = self.surface.buffer_mut() else {
             return;
         };
-        let input = self.input.take_egui_input(&self.window);
+        let mut input = self.input.take_egui_input(&self.window);
+        input.predicted_dt = interval.as_secs_f32();
         let ctx = self.input.egui_ctx().clone();
         let mut output = ctx.run_ui(input, |ui| self.app.ui(ui));
         self.input
             .handle_platform_output(&self.window, output.platform_output);
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
-        // Pointer motion often leaves everything visually unchanged. Reuse
-        // the actual last buffer only, and always process new texture data.
-        let unchanged = pixels.age() == 1
-            && output.textures_delta.is_empty()
-            && self.last_scale == output.pixels_per_point
-            && same_meshes(&self.last_meshes, &meshes);
-        if !unchanged {
-            self.last_scale = output.pixels_per_point;
-            self.renderer.render(
-                &mut BufferMutRef::new(
-                    bytemuck::cast_slice_mut(&mut pixels),
-                    size.width as usize,
-                    size.height as usize,
-                ),
-                &meshes,
-                &output.textures_delta,
-                output.pixels_per_point,
-            );
-            self.last_meshes = meshes;
-            output.textures_delta.clear();
-            // Softbuffer's high byte is reserved.
-            for pixel in pixels.iter_mut() {
-                *pixel &= 0x00ff_ffff;
-            }
-        }
+        let previous = pixels.age() == 1;
+        self.painter.paint(
+            &mut BufferMutRef::new(
+                bytemuck::cast_slice_mut(&mut pixels),
+                size.width as usize,
+                size.height as usize,
+            ),
+            previous,
+            meshes,
+            &output.textures_delta,
+            output.pixels_per_point,
+            self.app.banner_id(),
+        );
+        output.textures_delta.clear();
         self.window.pre_present_notify();
         let _ = pixels.present();
     }
-}
-
-#[test]
-fn frame_reuse_requires_matching_geometry_texture_and_clip() {
-    use egui::{
-        ClippedPrimitive, Rect, TextureId,
-        epaint::{Mesh, Primitive},
-    };
-    let frame = [ClippedPrimitive {
-        primitive: Primitive::Mesh(Mesh::default()),
-        clip_rect: Rect::EVERYTHING,
-    }];
-    assert!(same_meshes(&frame, &frame));
-    assert!(!same_meshes(&frame, &[]));
-    let mut changed = frame.clone();
-    changed[0].clip_rect = Rect::NOTHING;
-    assert!(!same_meshes(&frame, &changed));
-    changed[0].clip_rect = Rect::EVERYTHING;
-    changed[0].primitive = Primitive::Mesh(Mesh::with_texture(TextureId::Managed(1)));
-    assert!(!same_meshes(&frame, &changed));
 }
 
 impl ApplicationHandler<Instant> for Desktop {
@@ -156,15 +164,12 @@ impl ApplicationHandler<Instant> for Desktop {
             None,
         );
         let app = app::App::new(&ctx, data::storage_path());
+        self.interval = refresh_interval(&window);
         window.request_redraw();
         self.view = Some(View {
             window,
             surface,
-            last_scale: 0.,
-            last_meshes: Vec::new(),
-            // App paints an opaque background. Draw directly into softbuffer
-            // instead of retaining a second canvas and rasterized layers.
-            renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false),
+            painter: Default::default(),
             input,
             app,
         });
@@ -174,11 +179,24 @@ impl ApplicationHandler<Instant> for Desktop {
             return;
         };
         let response = view.input.on_window_event(&view.window, &event);
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Focused(true)
+                | WindowEvent::Resized(_)
+        ) {
+            let interval = refresh_interval(&view.window);
+            if self.interval != interval {
+                self.interval = interval;
+                self.frame_ready = Instant::now();
+            }
+        }
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::RedrawRequested => {
-                self.frame_ready = Instant::now() + Duration::from_nanos(1_000_000_000 / 60);
-                view.draw();
+                self.frame_ready = next_frame(self.frame_ready, Instant::now(), self.interval);
+                view.draw(self.interval);
             }
             _ if response.repaint => self.next = Some(Instant::now()),
             _ => {}
@@ -210,6 +228,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         proxy,
         next: None,
         frame_ready: Instant::now(),
+        interval: frame_interval(None),
         view: None,
     })
 }

@@ -124,6 +124,7 @@ impl App {
         &mut self,
         ctx: &Context,
         progress: f32,
+        copy: Option<Dialog>,
     ) -> Option<egui::LayerId> {
         let mut state = self.trail.pop()?;
         if let Some(pending) = &state.sentence_pending {
@@ -155,84 +156,143 @@ impl App {
         let mut next = None;
         let id = Id::unique(("sentences", state.id));
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
-        let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
-            ui.set_width((ctx.content_rect().width() - 92.).clamp(220., 640.));
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            let head = row(ui, 37.);
-            fit(
-                ui,
-                rect(head.min, head.width() - 48., 37.),
-                &format!("Example sentences · {}", state.details.word.term),
-                bold(23.),
-                INK,
-            );
-            let close = button(
-                ui,
-                rect(head.right_top() - vec2(36., 0.), 36., 36.),
-                "",
-                Some(Icon::Close),
-                Plain,
-            );
-            ui.add_space(8.);
-            para(
-                ui,
-                "Japanese with English translations · Tatoeba",
-                font(15.),
-                MUTED,
-            );
-            ui.add_space(12.);
-            ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height((ctx.content_rect().height() - 215.).clamp(100., 480.))
-                    .show(ui, |ui| {
-                        for sentence in &state.sentences {
-                            card(ui, |ui| {
-                                let en = sentence.translations.iter().find(|t| t.lang.as_deref() == Some("eng")).unwrap();
-                                let galley = self.sentence_links.layout(ui, &sentence.text, jp(19.),
-                                    (ui.available_width() - 96.).max(1.), Some(&state.details.word));
-                                let area = row(ui, galley.size.y.max(29.));
-                                let sentence_area = rect(area.min, (area.width() - 96.).max(1.), area.height());
-                                if let Some(word) = self.sentence_links.paint(ui, area.min, &galley, sentence_area) {
-                                    next = Some(word);
-                                }
-                                let action_y = (galley.first_base_center() - 14.5).max(0.);
-                                self.pin_example(ui,rect(area.right_top()-vec2(92.,-action_y),28.,29.),&state.details.word,&sentence.text,
-                                    || crate::sentences::Example::online(sentence));
-                                self.sentence_speaker(ui, rect(area.right_top() - vec2(60., -action_y), 28., 29.), &sentence.text);
-                                if button(ui, rect(area.right_top() - vec2(29., -action_y), 29., 29.), "", Some(Icon::Copy), Plain) {
-                                    ctx.copy_text(format!("{}\n{}", sentence.text, en.text));
-                                    self.notify("Sentence copied");
-                                }
-                                ui.add_space(5.);
-                                para(ui, &en.text, font(16.), MUTED);
-                                ui.add_space(8.);
-                                para(ui, &sentence.credit(), font(12.), MUTED);
-                                para(ui, &en.credit(), font(12.), MUTED);
-                            });
-                        }
-                        if state.sentence_pending.is_some() {
-                            para(ui, "Loading sentences…", font(16.), MUTED);
-                        } else if state.sentence_error {
-                            para(ui, "Could not load sentences from Tatoeba. Check your connection and try again.", font(16.), MUTED);
-                        } else if state.sentences.is_empty() {
-                            para(ui, "No additional sentences found.", font(16.), MUTED);
-                        }
-                        if state.sentence_pending.is_none() && let Some(url) = &state.sentence_next {
-                            ui.add_space(10.);
-                            let area = row(ui, 42.);
-                            if button(ui, area, if state.sentence_error { "Try again" } else { "Load more sentences" }, None, Outline) {
-                                state.sentence_error = false;
-                                state.sentence_pending = Some(tatoeba::fetch(url.clone(), ctx.clone()));
+        let duration = if self.library.animations && ctx.content_rect().width() >= 1228. {
+            0.5
+        } else {
+            0.
+        };
+        let slide = ctx.animate_bool_with_time_and_easing(
+            id.with("copy slide"),
+            copy.is_some(),
+            duration,
+            egui::emath::easing::cubic_out,
+        );
+        let mut dismiss_copy = false;
+        if slide == 0. || duration == 0. {
+            self.closing_sentence_copy = None;
+        }
+        let closing = self.closing_sentence_copy.take();
+        // Shift by half the width of the copy panel and gap.
+        let modal = dialogs::offset_modal(ctx, id, Frame::NONE, progress, -248. * slide, |ui| {
+            let panel = frame.show(ui, |ui| {
+                if copy.is_some() || closing.is_some() {
+                    let opacity = ui.opacity();
+                    ui.disable();
+                    ui.set_opacity(egui::lerp(opacity..=ui.opacity(), slide));
+                }
+                ui.set_width((ctx.content_rect().width() - 92.).clamp(220., 640.));
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                let head = row(ui, 37.);
+                fit(
+                    ui,
+                    rect(head.min, head.width() - 48., 37.),
+                    &format!("Example sentences · {}", state.details.word.term),
+                    bold(23.),
+                    INK,
+                );
+                let close = button(
+                    ui,
+                    rect(head.right_top() - vec2(36., 0.), 36., 36.),
+                    "",
+                    Some(Icon::Close),
+                    Plain,
+                );
+                ui.add_space(8.);
+                para(
+                    ui,
+                    "Japanese with English translations · Tatoeba",
+                    font(15.),
+                    MUTED,
+                );
+                ui.add_space(12.);
+                ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height((ctx.content_rect().height() - 215.).clamp(100., 480.))
+                        .show(ui, |ui| {
+                            for sentence in &state.sentences {
+                                card(ui, |ui| {
+                                    let en = sentence.translations.iter().find(|t| t.lang.as_deref() == Some("eng")).unwrap();
+                                    let galley = self.sentence_links.layout(ui, &sentence.text, jp(19.),
+                                        (ui.available_width() - 96.).max(1.), Some(&state.details.word));
+                                    let area = row(ui, galley.size.y.max(29.));
+                                    let sentence_area = rect(area.min, (area.width() - 96.).max(1.), area.height());
+                                    if let Some(word) = self.sentence_links.paint(ui, area.min, &galley, sentence_area) {
+                                        next = Some(word);
+                                    }
+                                    let action_y = (galley.first_base_center() - 14.5).max(0.);
+                                    self.pin_example(ui,rect(area.right_top()-vec2(92.,-action_y),28.,29.),&state.details.word,&sentence.text,
+                                        || crate::sentences::Example::online(sentence));
+                                    self.sentence_speaker(ui, rect(area.right_top() - vec2(60., -action_y), 28., 29.), &sentence.text);
+                                    if button(ui, rect(area.right_top() - vec2(29., -action_y), 29., 29.), "", Some(self.copy_icon("sentence", &sentence.text)), Plain) {
+                                        let opened_at = self.dialog_opened_at;
+                                        self.copy_sentence_dialog(&sentence.text, &en.text);
+                                        if ctx.content_rect().width() >= 1228. {
+                                            self.dialog_opened_at = opened_at;
+                                        }
+                                        if let Some(Dialog::CopyText { return_to_sentences, .. }) = &mut self.dialog {
+                                            *return_to_sentences = true;
+                                        }
+                                    }
+                                    ui.add_space(5.);
+                                    para(ui, &en.text, font(16.), MUTED);
+                                    ui.add_space(8.);
+                                    para(ui, &sentence.credit(), font(12.), MUTED);
+                                    para(ui, &en.credit(), font(12.), MUTED);
+                                });
                             }
-                        }
-                    });
-            close
+                            if state.sentence_pending.is_some() {
+                                para(ui, "Loading sentences…", font(16.), MUTED);
+                            } else if state.sentence_error {
+                                para(ui, "Could not load sentences from Tatoeba. Check your connection and try again.", font(16.), MUTED);
+                            } else if state.sentences.is_empty() {
+                                para(ui, "No additional sentences found.", font(16.), MUTED);
+                            }
+                            if state.sentence_pending.is_none() && let Some(url) = &state.sentence_next {
+                                ui.add_space(10.);
+                                let area = row(ui, 42.);
+                                if button(ui, area, if state.sentence_error { "Try again" } else { "Load more sentences" }, None, Outline) {
+                                    state.sentence_error = false;
+                                    state.sentence_pending = Some(tatoeba::fetch(url.clone(), ctx.clone()));
+                                }
+                            }
+                        });
+                close
+            });
+            if let Some(dialog @ Dialog::CopyText { sentence, translation, romaji, .. }) = copy.as_ref().or(closing.as_ref()) {
+                let bounds = panel.response.rect;
+                let rows = [sentence, translation, romaji].into_iter()
+                    .filter(|value| !value.trim().is_empty()).count();
+                let height = 162. + 50. * rows as f32;
+                let origin = bounds.right_center() + vec2(24., -height / 2.);
+                let mut side = ui.new_child(UiBuilder::new()
+                    .id_salt("sentence copy")
+                    .sense(egui::Sense::CLICK | egui::Sense::DRAG)
+                    .max_rect(rect(origin, 472., height)));
+                if closing.is_some() {
+                    side.disable();
+                }
+                side.set_opacity(ui.opacity() * slide);
+                dismiss_copy = Frame::new().fill(WHITE).inner_margin(26).corner_radius(16)
+                    .show(&mut side, |ui| self.dialog_body(ui, dialog, "Copy sentence")).inner;
+            }
+            panel.inner
         });
         self.trail.push(state);
+        self.closing_sentence_copy = closing;
+        if let Some(dialog) = copy {
+            self.dialog = Some(if dismiss_copy || modal.should_close() {
+                self.closing_sentence_copy = Some(dialog);
+                ctx.request_repaint();
+                Dialog::Sentences
+            } else {
+                dialog
+            });
+            return Some(modal.response.layer_id);
+        }
         if let Some(word) = next {
             self.show_word(word);
             ctx.request_repaint();
-        } else if !modal.inner && !modal.should_close() {
+        } else if !modal.inner && !modal.should_close() && self.dialog.is_none() {
             self.dialog = Some(Dialog::Sentences);
         }
         Some(modal.response.layer_id)
@@ -318,11 +378,13 @@ impl App {
             ui,
             rect(top.right_center() - vec2(267., 19.), 130., 38.),
             "Copy word",
-            Some(Icon::Copy),
+            Some(self.copy_icon("word", &word.term)),
             Plain,
         ) {
-            ui.ctx().copy_text(word.term.clone());
-            self.notify("Word copied");
+            let reading = state.details.entry.forms.iter()
+                .find(|pair| pair[0] == word.term && word.reading.is_empty())
+                .map_or(word.reading.as_str(), |pair| pair[1].as_str());
+            self.copy_word_dialog(&word.term, reading);
         }
         self.add_button(ui, top.right_center() - vec2(125., 19.), word);
         self.trail.push(state);
@@ -424,7 +486,7 @@ impl App {
             ui.add_space(20.);
         }
         let mut next = None;
-        let mut copied = false;
+        let mut copied = None;
         let start = ui.next_widget_position();
         let w = ui.available_width();
         let gap = if w > 860. { 26. } else { 16. };
@@ -460,9 +522,12 @@ impl App {
                 || !self.searched.is_empty()
                 || !self.trail.is_empty())
         {
+            let definition = extra.join(" · ");
             card(&mut main, |ui| {
-                para(
+                let bar = row(ui, 25.);
+                fit(
                     ui,
+                    rect(bar.min, (bar.width() - 36.).max(1.), 25.),
                     if matches!(self.page, Page::List(_)) && self.trail.is_empty() {
                         "List definition"
                     } else {
@@ -471,8 +536,22 @@ impl App {
                     bold(14.),
                     GREEN,
                 );
+                let copy = rect(pos2(bar.right() - 29., bar.top() - 2.), 29., 29.);
+                let response = hit(ui, copy);
+                icon(
+                    ui,
+                    self.copy_icon("definition", &definition),
+                    copy.center(),
+                    16.,
+                    hover_color(&response, MUTED, RED),
+                );
+                if response.on_hover_text("Copy definition").clicked() {
+                    ui.ctx().copy_text(definition.clone());
+                    self.mark_copied(ui.ctx(), "definition", &definition);
+                    copied = Some("Definition copied");
+                }
                 ui.add_space(4.);
-                para(ui, &extra.join(" · "), font(17.), INK);
+                para(ui, &definition, font(17.), INK);
             });
         }
         for (i, sense) in meanings.iter().enumerate() {
@@ -488,12 +567,31 @@ impl App {
                     &label
                 };
                 let bar = row(ui, 25.);
+                let copy = rect(pos2(bar.right() - 29., bar.top() - 2.), 29., 29.);
+                let copy_response = hit(ui, copy);
+                icon(
+                    ui,
+                    self.copy_icon("definition", &sense.meaning),
+                    copy.center(),
+                    16.,
+                    hover_color(&copy_response, MUTED, RED),
+                );
+                if copy_response.on_hover_text("Copy definition").clicked() {
+                    let mut definition = sense.meaning.clone();
+                    if !sense.notes.is_empty() {
+                        definition.push('\n');
+                        definition.push_str(&sense.notes.join(" · "));
+                    }
+                    ui.ctx().copy_text(definition);
+                    self.mark_copied(ui.ctx(), "definition", &sense.meaning);
+                    copied = Some("Definition copied");
+                }
                 let badge = rect(bar.min, 26., 25.);
                 ui.painter().rect_filled(badge, 7, PALE);
                 center(ui, badge.center(), &(i + 1).to_string(), bold(14.), RED);
                 fit(
                     ui,
-                    rect(bar.min + vec2(36., 0.), bar.width() - 36., 25.),
+                    rect(bar.min + vec2(36., 0.), (bar.width() - 72.).max(1.), 25.),
                     kind,
                     bold(15.),
                     GREEN,
@@ -553,14 +651,13 @@ impl App {
                     });
                     icon(
                         ui,
-                        Icon::Copy,
+                        self.copy_icon("sentence", ja),
                         copy.center(),
                         16.,
                         hover_color(&resp, MUTED, RED),
                     );
                     if resp.clicked() {
-                        ui.ctx().copy_text(format!("{ja}\n{en}"));
-                        copied = true;
+                        self.copy_sentence_dialog(ja, en);
                     }
                     resp.on_hover_text(if id.is_empty() {
                         "Copy sentence".to_owned()
@@ -718,8 +815,8 @@ impl App {
             height = height.max(side.min_rect().height());
         }
         ui.add_space(height);
-        if copied {
-            self.notify("Sentence copied");
+        if let Some(message) = copied {
+            self.notify(message);
         }
         self.trail.push(state);
         if let Some(word) = next {
@@ -1131,7 +1228,7 @@ fn conjugation_rows_keep_scroll_extent_and_remeasure_when_romaji_changes() {
     let mut draw = |offset, show_romaji| {
         set_show_romaji(&ctx, show_romaji);
         let mut content_height = 0.;
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(rect(Pos2::ZERO, 640., 240.)),
                 ..Default::default()
@@ -1146,6 +1243,7 @@ fn conjugation_rows_keep_scroll_extent_and_remeasure_when_romaji_changes() {
                     .y;
             },
         );
+        output.textures_delta.clear();
         let painted = output
             .shapes
             .iter()

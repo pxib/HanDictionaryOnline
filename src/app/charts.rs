@@ -18,19 +18,71 @@ pub(super) struct Charts {
     draft: String,
 }
 
+fn preview_width(ctx: &Context) -> f32 {
+    (ctx.content_rect().height() - 190.).clamp(280., 350.) + 320.
+}
+
+pub(super) fn fits_preview(ctx: &Context) -> bool {
+    ctx.content_rect().width() >= 836. + 24. + preview_width(ctx) + 48.
+}
+
 impl App {
     pub(super) fn charts_dialog(
         &mut self,
         ctx: &Context,
         mut charts: Charts,
         progress: f32,
+        mut active: Option<strokes::Preview>,
     ) -> egui::LayerId {
         let id = Id::unique("character charts");
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
         let mut preview = None;
-        let modal = dialogs::animated_modal(ctx, id, frame, progress, |ui| {
-            charts.show(ui, &self.library, &mut preview)
+        let duration = if self.library.animations && fits_preview(ctx) { 0.5 } else { 0. };
+        let slide = ctx.animate_bool_with_time_and_easing(
+            id.with("stroke slide"), active.is_some(), duration, egui::emath::easing::cubic_out,
+        );
+        if slide == 0. || duration == 0. {
+            self.closing_strokes = None;
+        }
+        let width = preview_width(ctx);
+        let offset = -(width + 24.) * slide / 2.;
+        let mut dismiss = false;
+        let closing = active.is_none();
+        let modal = dialogs::offset_modal(ctx, id, Frame::NONE, progress, offset, |ui| {
+            let panel = frame.show(ui, |ui| {
+                if active.is_some() || self.closing_strokes.is_some() {
+                    let opacity = ui.opacity();
+                    ui.disable();
+                    ui.set_opacity(egui::lerp(opacity..=ui.opacity(), slide));
+                }
+                charts.show(ui, &self.library, &mut preview)
+            });
+            if let Some(stroke) = active.as_mut().or(self.closing_strokes.as_mut()) {
+                let height = width - 190.;
+                let origin = panel.response.rect.right_center() + vec2(24., -height / 2.);
+                let mut side = ui.new_child(UiBuilder::new()
+                    .id_salt("chart strokes")
+                    .sense(egui::Sense::CLICK | egui::Sense::DRAG)
+                    .max_rect(rect(origin, width, height)));
+                if closing {
+                    side.disable();
+                }
+                side.set_opacity(ui.opacity() * slide);
+                dismiss = frame.show(&mut side, |ui| stroke.body(ui)).inner;
+            }
+            panel.inner
         });
+        if let Some(mut stroke) = active {
+            if dismiss || modal.should_close() {
+                self.closing_strokes = Some(stroke);
+                self.dialog = Some(Dialog::Charts(charts));
+                ctx.request_repaint();
+            } else {
+                stroke.return_to = Some(Box::new(charts));
+                self.dialog = Some(Dialog::Strokes(stroke));
+            }
+            return modal.response.layer_id;
+        }
         if modal.should_close() {
             return modal.response.layer_id;
         }
@@ -39,7 +91,11 @@ impl App {
             Action::Stay => {
                 if let Some(mut preview) = preview {
                     preview.return_to = Some(Box::new(charts));
-                    self.open(Dialog::Strokes(preview));
+                    if fits_preview(ctx) {
+                        self.dialog = Some(Dialog::Strokes(preview));
+                    } else {
+                        self.open(Dialog::Strokes(preview));
+                    }
                     ctx.request_repaint();
                 } else {
                     self.dialog = Some(Dialog::Charts(charts));

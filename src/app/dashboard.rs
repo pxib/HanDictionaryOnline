@@ -99,12 +99,134 @@ fn pair(ui: &mut Ui, h: f32) -> (Rect, Rect) {
     )
 }
 
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    total: usize,
+    seen: usize,
+    solid: usize,
+    ready: usize,
+    attempts: u64,
+    correct: u64,
+}
+
+struct WeakArea {
+    name: String,
+    skill: Skill,
+    correct: u64,
+    answered: u64,
+}
+
+pub(super) struct Summary {
+    at: DateTime<Local>,
+    revision: u64,
+    next_retry: Option<i64>,
+    later: Option<i64>,
+    total: usize,
+    due: usize,
+    new: usize,
+    introductions: usize,
+    mastered: usize,
+    upcoming: [usize; 7],
+    skills: [Progress; Skill::BASIC.len() + Skill::SENTENCES.len()],
+    weak: Vec<WeakArea>,
+}
+
+impl Summary {
+    fn current(&self, now: DateTime<Local>) -> bool {
+        now.date_naive() == self.at.date_naive()
+            && now >= self.at
+            && self.next_retry.is_none_or(|t| now.timestamp() < t)
+    }
+
+    fn new(pool: &[Target<'_>], learning: &Learning, now: DateTime<Local>) -> Self {
+        let today = now.date_naive();
+        let mut stats = Self {
+            at: now,
+            revision: learning.revision,
+            next_retry: None,
+            later: None,
+            total: pool.len(),
+            due: 0,
+            new: 0,
+            introductions: 0,
+            mastered: 0,
+            upcoming: [0; 7],
+            skills: Default::default(),
+            weak: Vec::new(),
+        };
+        let mut sentences = std::collections::HashSet::new();
+        let mut weak = Vec::with_capacity(4);
+        for target in pool {
+            let skill = &mut stats.skills[target.skill as usize];
+            skill.total += 1;
+            let Some(c) = target.progress(learning) else {
+                stats.new += 1;
+                if stats.introductions < 10
+                    && target.example.is_none_or(|e| sentences.insert(&e.ja))
+                {
+                    stats.introductions += 1;
+                }
+                continue;
+            };
+            skill.seen += 1;
+            skill.attempts += c.counts.answered;
+            skill.correct += c.counts.correct;
+            if c.mastered() {
+                skill.solid += 1;
+                stats.mastered += 1;
+            }
+            if c.ready(now) {
+                stats.due += 1;
+                skill.ready += 1;
+            } else {
+                if let Some(t) = c.retry_at {
+                    stats.next_retry = Some(stats.next_retry.unwrap_or(t).min(t));
+                    if c.due == today {
+                        stats.later = Some(stats.later.unwrap_or(t).min(t));
+                    }
+                }
+                let days = (c.due - today).num_days();
+                if (1..=7).contains(&days) {
+                    stats.upcoming[days as usize - 1] += 1;
+                }
+            }
+            if c.weak() {
+                let key = (
+                    c.due,
+                    std::cmp::Reverse(c.counts.answered.saturating_sub(c.counts.correct)),
+                );
+                let index = weak.partition_point(|(k, _, _)| *k <= key);
+                if index < 3 {
+                    weak.insert(index, (key, target, c));
+                    weak.truncate(3);
+                }
+            }
+        }
+        stats.weak = weak
+            .into_iter()
+            .map(|(_, t, c)| WeakArea {
+                name: if t.example.is_some() {
+                    &t.word.term
+                } else {
+                    t.name()
+                }
+                .to_owned(),
+                skill: t.skill,
+                correct: c.counts.correct,
+                answered: c.counts.answered,
+            })
+            .collect();
+        stats
+    }
+}
+
 impl App {
     pub(super) fn begin(&mut self, quiz: Quiz) {
         if quiz.questions.is_empty() {
             self.notify("No matching exercises. Check the saved words and their readings.");
             return;
         }
+        self.quiz_pad = None;
         self.quiz = Some(quiz);
         self.go(Page::Quiz);
     }
@@ -136,36 +258,19 @@ impl App {
             return;
         }
         ui.add_space(18.);
-        let pool = self.examples.pool(&self.library, None);
+        // A repaint only needs counts and the three visible weak cards. Build
+        // the full exercise pool again only for a new summary or a quiz.
         let learning = &self.library.learning;
-        let mut due = 0;
-        let mut new = 0;
-        let mut introductions = 0;
-        let mut sentences = std::collections::HashSet::new();
-        let mut upcoming = [0; 7];
-        let mut weak = vec![];
-        let mut later = None;
-        for target in &pool {
-            let Some(c) = target.progress(learning) else {
-                new += 1;
-                if introductions < 10 && target.example.is_none_or(|e| sentences.insert(&e.ja)) {
-                    introductions += 1;
-                }
-                continue;
-            };
-            if c.ready(now) {
-                due += 1;
-            } else if c.due == today {
-                if let Some(t) = c.retry_at {
-                    later = Some(later.unwrap_or(t).min(t));
-                }
-            } else if let 1..=7 = (c.due - today).num_days() {
-                upcoming[(c.due - today).num_days() as usize - 1] += 1;
-            }
-            if c.weak() {
-                weak.push((target, c));
-            }
+        if self
+            .dashboard_summary
+            .as_ref()
+            .is_none_or(|s| s.revision != learning.revision || !s.current(now))
+        {
+            let pool = self.examples.pool(&self.library, None);
+            self.dashboard_summary = Some(Box::new(Summary::new(&pool, learning, now)));
         }
+        let stats = self.dashboard_summary.as_ref().unwrap();
+        let (due, new, introductions) = (stats.due, stats.new, stats.introductions);
         let studied = learning.history.get(&today);
         let done = studied.map_or(0, |h| h.answered);
         let correct = studied.map_or(0, |h| h.correct);
@@ -178,9 +283,9 @@ impl App {
         text(ui, p + vec2(42., 26.), "Today", bold(19.), INK);
         let headline = if due > 0 {
             format!("{due} due now")
-        } else if pool.is_empty() {
+        } else if stats.total == 0 {
             "Build your first list".into()
-        } else if new == pool.len() {
+        } else if new == stats.total {
             "Start learning".into()
         } else {
             "All caught up".into()
@@ -194,7 +299,7 @@ impl App {
         );
         let label = if due > 0 {
             format!("Review {}", due.min(20))
-        } else if pool.is_empty() {
+        } else if stats.total == 0 {
             "My lists".into()
         } else if new > 0 {
             format!("Learn {introductions} new")
@@ -209,8 +314,9 @@ impl App {
             Primary,
         ) {
             if due == 0 && new == 0 {
+                self.quiz_pad = None;
                 self.quiz = None;
-                let page = if pool.is_empty() {
+                let page = if stats.total == 0 {
                     Page::Lists
                 } else {
                     Page::Quiz
@@ -225,7 +331,7 @@ impl App {
         } else {
             "No answers yet today".into()
         };
-        let detail = if let Some(time) = later {
+        let detail = if let Some(time) = stats.later {
             format!("Next retry in {} min", (time - now.timestamp() + 59) / 60)
         } else {
             format!("{new} new cards")
@@ -256,23 +362,17 @@ impl App {
             ui,
             rect(forecast.min + vec2(12., 48.), forecast.width() - 24., 96.),
             today + Days::new(1),
-            upcoming,
+            stats.upcoming,
             RED,
         );
 
         ui.add_space(16.);
         let (skills, right) = pair(ui, 423.);
-        action = action.or(exercises(
-            ui,
-            skills,
-            &pool,
-            learning,
-            now,
-            &mut self.sentence_tab,
-        ));
+        action = action.or(exercises(ui, skills, stats, &mut self.sentence_tab));
         study_history(ui, right, learning, today);
-        action = action.or(weak_areas(ui, right, &mut weak));
+        action = action.or(weak_areas(ui, right, &stats.weak));
         if let Some(session) = action {
+            let pool = self.examples.pool(&self.library, None);
             let selected = select(&pool, learning, now, session);
             let name = match session {
                 Session::Due => "Daily review",
@@ -317,6 +417,7 @@ impl App {
                     Some(Icon::Quiz),
                     Outline,
                 ) {
+                    let pool = self.examples.pool(&self.library, None);
                     let selected: Vec<_> = pool
                         .iter()
                         .filter(|t| t.example.is_some_and(|e| e.ja == pinned.example.ja))
@@ -345,9 +446,7 @@ impl App {
 fn exercises(
     ui: &mut Ui,
     skills: Rect,
-    pool: &[Target<'_>],
-    learning: &Learning,
-    now: DateTime<Local>,
+    stats: &Summary,
     sentence_tab: &mut bool,
 ) -> Option<Session> {
     panel(ui, skills);
@@ -375,10 +474,7 @@ fn exercises(
                 .rect_filled(rect(tab.left_bottom(), w - 8., 3.), 2, RED);
         }
     }
-    let mastered = pool
-        .iter()
-        .filter(|t| t.progress(learning).is_some_and(Card::mastered))
-        .count();
+    let mastered = stats.mastered;
     ui.painter().text(
         skills.right_top() + vec2(-20., 28.),
         egui::Align2::RIGHT_CENTER,
@@ -387,37 +483,30 @@ fn exercises(
         GREEN,
     );
     let group = if *sentence_tab {
-        Skill::SENTENCES
+        Skill::SENTENCES.as_slice()
     } else {
-        Skill::BASIC
+        Skill::BASIC.as_slice()
     };
-    for (i, skill) in group.into_iter().enumerate() {
+    let height = (skills.height() - 63.) / group.len() as f32;
+    for (i, &skill) in group.iter().enumerate() {
         let area = rect(
-            p + vec2(-12., 57. + 60. * i as f32),
+            p + vec2(-12., 57. + height * i as f32),
             skills.width() - 16.,
-            59.,
+            height - 1.,
         );
         line(
             ui,
             area.min + vec2(12., 0.),
             area.right_top() - vec2(12., 0.),
         );
-        let mut total = 0;
-        let mut seen = 0;
-        let mut solid = 0;
-        let mut ready = 0;
-        let mut attempts = 0;
-        let mut correct = 0;
-        for t in pool.iter().filter(|t| t.skill == skill) {
-            total += 1;
-            if let Some(card) = t.progress(learning) {
-                seen += 1;
-                attempts += card.counts.answered;
-                correct += card.counts.correct;
-                solid += usize::from(card.mastered());
-                ready += usize::from(card.ready(now));
-            }
-        }
+        let Progress {
+            total,
+            seen,
+            solid,
+            ready,
+            attempts,
+            correct,
+        } = stats.skills[skill as usize];
         if total > 0 {
             let response = hit(ui, area);
             ui.painter()
@@ -436,21 +525,7 @@ fn exercises(
             (PALE, RED)
         };
         ui.painter().rect_filled(tile, 9, bg);
-        if matches!(skill, Skill::Listening | Skill::SentenceListening) {
-            icon(ui, Icon::Speaker, tile.center(), 21., fg);
-        } else {
-            center(
-                ui,
-                tile.center(),
-                if skill.is_sentence() {
-                    ["文", "語", "", "書", "組", "読"][i]
-                } else {
-                    ["語", "あ", "", "意", "音", "字"][i]
-                },
-                jp(21.),
-                fg,
-            );
-        }
+        quiz_view::skill_icon(ui, skill, tile.center(), fg);
         let left = area.left_center() + vec2(64., 0.);
         text(ui, left - vec2(0., 10.), skill.label(), bold(16.), INK);
         let status = if total == 0 {
@@ -546,7 +621,7 @@ fn study_history(ui: &mut Ui, right: Rect, learning: &Learning, today: NaiveDate
     );
 }
 
-fn weak_areas(ui: &mut Ui, right: Rect, weak: &mut [(&Target<'_>, &Card)]) -> Option<Session> {
+fn weak_areas(ui: &mut Ui, right: Rect, weak: &[WeakArea]) -> Option<Session> {
     let trouble = rect(
         right.min + vec2(0., 207.),
         right.width(),
@@ -581,33 +656,22 @@ fn weak_areas(ui: &mut Ui, right: Rect, weak: &mut [(&Target<'_>, &Card)]) -> Op
         ) {
             action = Some(Session::Weak);
         }
-        weak.sort_by_key(|(_, c)| {
-            (
-                c.due,
-                std::cmp::Reverse(c.counts.answered.saturating_sub(c.counts.correct)),
-            )
-        });
-        for (i, (t, c)) in weak.iter().take(3).enumerate() {
+        for (i, area) in weak.iter().enumerate() {
             let pos = p + vec2(0., 57. + i as f32 * 44.);
             line(ui, pos, pos + vec2(trouble.width() - 40., 0.));
             let w = (trouble.width() - 40.) * 0.32;
-            let name = if t.example.is_some() {
-                &t.word.term
-            } else {
-                t.name()
-            };
-            fit(ui, rect(pos, w - 4., 44.), name, jp(19.), INK);
+            fit(ui, rect(pos, w - 4., 44.), &area.name, jp(19.), INK);
             fit(
                 ui,
                 rect(pos + vec2(w, 0.), trouble.width() - w - 94., 44.),
-                t.skill.label(),
+                area.skill.label(),
                 font(15.),
                 MUTED,
             );
             ui.painter().text(
                 pos + vec2(trouble.width() - 40., 22.),
                 egui::Align2::RIGHT_CENTER,
-                format!("{}/{}", c.counts.correct, c.counts.answered),
+                format!("{}/{}", area.correct, area.answered),
                 bold(14.),
                 RED,
             );
@@ -627,6 +691,35 @@ fn weak_areas(ui: &mut Ui, right: Rect, weak: &mut [(&Target<'_>, &Card)]) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_expires_on_retry_day_change_and_clock_rollback() {
+        let now = Local::now();
+        let word = Word::new("犬", "いぬ", "Dog", "");
+        let pool = Target::collect([&word].into_iter());
+        let mut learning = Learning::default();
+        for target in &pool {
+            learning
+                .answer(target.skill, &target.id, false, now)
+                .unwrap();
+        }
+        let summary = Summary::new(&pool, &learning, now);
+        assert!(summary.current(now));
+        assert!(!summary.current(now - chrono::Duration::seconds(1)));
+        assert_eq!(summary.weak.len(), 3);
+        assert_eq!(summary.weak[0].skill, pool[0].skill);
+        assert_eq!(summary.new, 0);
+        assert_eq!(summary.due, 0);
+        assert_eq!(summary.skills[Skill::Meaning as usize].attempts, 1);
+        let retry = DateTime::from_timestamp(summary.next_retry.unwrap(), 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert!(!summary.current(retry));
+        assert_eq!(Summary::new(&pool, &learning, retry).due, pool.len());
+        let fresh = Summary::new(&pool, &Learning::default(), now);
+        assert_eq!(fresh.new, pool.len());
+        assert!(!fresh.current(now + chrono::Duration::days(2)));
+    }
 
     #[test]
     fn shared_schedules_follow_saved_identities_and_retire_when_absent() {

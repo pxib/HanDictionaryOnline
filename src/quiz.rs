@@ -50,11 +50,18 @@ impl<'a> Target<'a> {
                 if !characters.insert(ch) {
                     continue;
                 }
-                for skill in [Skill::KanjiMeaning, Skill::KanjiReading, Skill::Recognition] {
-                    let available = if skill == Skill::KanjiReading {
-                        k.readings().next().is_some()
-                    } else {
-                        !k.meanings.is_empty()
+                for skill in [
+                    Skill::KanjiMeaning,
+                    Skill::KanjiReading,
+                    Skill::Recognition,
+                    Skill::Handwriting,
+                ] {
+                    let available = match skill {
+                        Skill::KanjiReading => k.readings().next().is_some(),
+                        Skill::Handwriting => {
+                            !k.meanings.is_empty() && crate::handwriting::curve_offset(ch).is_some()
+                        }
+                        _ => !k.meanings.is_empty(),
                     };
                     if available {
                         targets.push(Self {
@@ -100,7 +107,7 @@ impl<'a> Target<'a> {
                 .unwrap()
                 .clone(),
             Skill::Recognition => self.id.clone(),
-            _ => unreachable!("sentence exercises use recall"),
+            _ => unreachable!("only multiple choice questions need distractors"),
         }
     }
 }
@@ -149,6 +156,7 @@ impl Question {
             Skill::KanjiMeaning => "What does this kanji mean?",
             Skill::KanjiReading => "Which reading belongs to this kanji?",
             Skill::Recognition => "Which kanji has this meaning?",
+            Skill::Handwriting => "Write the kanji",
             Skill::Comprehension => "What does this sentence mean?",
             Skill::Context => "Supply the missing Japanese word.",
             Skill::SentenceListening => "Listen and recall the meaning.",
@@ -159,7 +167,7 @@ impl Question {
     }
 
     pub fn clue(&self) -> String {
-        if self.skill == Skill::Recognition {
+        if matches!(self.skill, Skill::Recognition | Skill::Handwriting) {
             kanji(self.id.chars().next().unwrap()).unwrap().gloss()
         } else {
             self.id.clone()
@@ -227,14 +235,14 @@ impl Quiz {
         let candidates = std::cell::LazyCell::new(|| distractors::Pool::new(pool, &FALLBACK));
         let mut questions = Vec::new();
         for &t in selected {
-            if let Some(example) = t.example {
+            if t.example.is_some() || t.skill == Skill::Handwriting {
                 questions.push(Question {
                     word: t.word.clone(),
                     skill: t.skill,
                     id: t.id.clone(),
-                    exercise: Some(Box::new(crate::sentences::Exercise::new(
-                        example, t.word, t.skill,
-                    ))),
+                    exercise: t.example.map(|example| {
+                        Box::new(crate::sentences::Exercise::new(example, t.word, t.skill))
+                    }),
                     // Manual and automatic ratings both map to Again (0) or Good (1).
                     answer: 1,
                     choices: vec![],
@@ -281,7 +289,7 @@ impl Quiz {
         for q in &mut self.questions {
             if let Some(ex) = &mut q.exercise {
                 **ex = crate::sentences::Exercise::new(&ex.example, &q.word, q.skill);
-            } else {
+            } else if !q.choices.is_empty() {
                 let answer = q.choices[q.answer].clone();
                 q.choices.shuffle(&mut rng);
                 q.answer = q.choices.iter().position(|c| *c == answer).unwrap();
@@ -311,8 +319,15 @@ mod tests {
         let dog = Word::new("犬", "いぬ", "Dog", "Noun");
         let pool = Target::collect(std::iter::once(&dog));
         let mut quiz = Quiz::build("Test".into(), &pool.iter().collect::<Vec<_>>(), &pool);
-        assert_eq!(quiz.questions.len(), 6);
+        assert_eq!(quiz.questions.len(), 7);
         for q in &mut quiz.questions {
+            if q.skill == Skill::Handwriting {
+                assert!(q.choices.is_empty());
+                assert_eq!(q.id, "犬");
+                assert!(q.clue().contains("dog"));
+                q.pick = Some(1);
+                continue;
+            }
             assert_eq!(q.choices.iter().collect::<HashSet<_>>().len(), 4);
             let answer = &q.choices[q.answer];
             match q.skill {
@@ -331,7 +346,7 @@ mod tests {
                 q.answer
             });
         }
-        assert_eq!(quiz.score(), 5);
+        assert_eq!(quiz.score(), 6);
         quiz.retry(true);
         assert_eq!(quiz.questions.len(), 1);
         let q = &quiz.questions[0];

@@ -15,6 +15,7 @@ pub enum Skill {
     KanjiMeaning,
     KanjiReading,
     Recognition,
+    Handwriting,
     Comprehension,
     Context,
     SentenceListening,
@@ -24,13 +25,14 @@ pub enum Skill {
 }
 
 impl Skill {
-    pub const BASIC: [Self; 6] = [
+    pub const BASIC: [Self; 7] = [
         Self::Meaning,
         Self::Reading,
         Self::Listening,
         Self::KanjiMeaning,
         Self::KanjiReading,
         Self::Recognition,
+        Self::Handwriting,
     ];
     pub const SENTENCES: [Self; 6] = [
         Self::Comprehension,
@@ -53,6 +55,7 @@ impl Skill {
             Self::KanjiMeaning => "Kanji meanings",
             Self::KanjiReading => "Kanji readings",
             Self::Recognition => "Kanji recognition",
+            Self::Handwriting => "Handwriting",
             Self::Comprehension => "Comprehension",
             Self::Context => "Missing word",
             Self::SentenceListening => "Sentence listening",
@@ -65,13 +68,16 @@ impl Skill {
     pub fn is_kanji(self) -> bool {
         matches!(
             self,
-            Self::KanjiMeaning | Self::KanjiReading | Self::Recognition
+            Self::KanjiMeaning | Self::KanjiReading | Self::Recognition | Self::Handwriting
         )
     }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Learning {
+    // In-memory change counter for views that summarize review schedules.
+    #[serde(skip)]
+    pub(crate) revision: u64,
     pub cards: BTreeMap<Skill, BTreeMap<String, Card>>,
     pub history: BTreeMap<NaiveDate, Counts>,
 }
@@ -128,6 +134,7 @@ impl Learning {
         now: DateTime<Local>,
     ) -> Result<String, fsrs::FSRSError> {
         let (card, feedback) = Self::schedule(self.get(skill, id), correct, now)?;
+        self.revision += 1;
         let day = self.history.entry(now.date_naive()).or_default();
         day.answered += 1;
         day.correct += u64::from(correct);
@@ -208,6 +215,7 @@ impl Correction {
         id: &str,
     ) -> Result<String, fsrs::FSRSError> {
         let (card, feedback) = Learning::schedule(self.before.as_ref(), true, self.at)?;
+        learning.revision += 1;
         learning
             .cards
             .entry(skill)

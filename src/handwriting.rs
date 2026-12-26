@@ -9,6 +9,21 @@ pub use stabilizer::Stabilizer;
 
 pub type Ink = Vec<Vec<Pos2>>;
 
+// Stroke previews and recognition templates cover the same characters.
+// Check eligibility without initializing the recognizer on the dashboard.
+pub const CURVE_INDEX: &[[u8; 8]] = include_bytes!(concat!(env!("OUT_DIR"), "/curves.index"))
+    .as_chunks::<8>()
+    .0;
+
+pub fn curve_offset(ch: char) -> Option<usize> {
+    let i = CURVE_INDEX
+        .binary_search_by_key(&(ch as u32), |row| {
+            u32::from_le_bytes(row[..4].try_into().unwrap())
+        })
+        .ok()?;
+    Some(u32::from_le_bytes(CURVE_INDEX[i][4..].try_into().unwrap()) as usize)
+}
+
 // Keep only the grid cells for the coarse pass. Re-sample the original
 // byte coordinates for just the 192 candidates that reach trajectory scoring.
 struct Template {
@@ -297,9 +312,31 @@ impl Profile {
 pub struct Recognition {
     scores: BTreeMap<char, f32>,
     signature: neural::Signature,
+    close_matches: Vec<(char, bool)>,
 }
 
 impl Recognition {
+    /// Quiz users cannot pick from the dictionary's candidate grid. Resolve
+    /// ambiguous shapes using pen lifts, without consulting the answer key.
+    pub fn quiz_guess(&self, profile: &Profile) -> Option<char> {
+        let ranked = self.scored(profile, None, None);
+        let &(first, score) = ranked.first()?;
+        // Keep personal selections and clear winners. Only reconsider a
+        // close contender whose stroke count differs from the drawing.
+        if self.scores.get(&first) != Some(&score) || !self.close_matches.contains(&(first, false))
+        {
+            return Some(first);
+        }
+        Some(
+            ranked
+                .iter()
+                .take(4)
+                .map(|&(ch, _)| ch)
+                .find(|&ch| self.close_matches.contains(&(ch, true)))
+                .unwrap_or(first),
+        )
+    }
+
     pub fn example(&self, ch: char) -> Example {
         Example {
             ch,
@@ -308,6 +345,19 @@ impl Recognition {
     }
 
     pub fn ranked(&self, profile: &Profile, left: Option<char>, right: Option<char>) -> Vec<char> {
+        self.scored(profile, left, right)
+            .into_iter()
+            .take(16)
+            .map(|(ch, _)| ch)
+            .collect()
+    }
+
+    fn scored(
+        &self,
+        profile: &Profile,
+        left: Option<char>,
+        right: Option<char>,
+    ) -> Vec<(char, f32)> {
         let mut scores = self.scores.clone();
         // Small context bonus only for actual dictionary pairs at the caret.
         if left.is_some() || right.is_some() {
@@ -340,7 +390,7 @@ impl Recognition {
         }
         let mut ranks: Vec<_> = scores.into_iter().collect();
         ranks.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        ranks.into_iter().take(16).map(|(ch, _)| ch).collect()
+        ranks
     }
 }
 
@@ -377,12 +427,109 @@ pub fn recognize(ink: &Ink) -> Recognition {
         *scores.entry(ch).or_default() +=
             (0.8 + 0.3 * confidence) * (0.65 + 0.35 * fit) / (1. + 0.32 * rank as f32);
     }
-    Recognition { scores, signature }
+    // A count alone is weak evidence (joined strokes are common). Only
+    // break ties between plausible matches from both recognition methods.
+    let close_matches = shape
+        .iter()
+        .take(8)
+        .filter_map(|&(ch, error)| {
+            if error > shape[0].1 + 0.006
+                || !visual
+                    .iter()
+                    .take(5)
+                    .any(|&(label, logit)| label == ch && visual[0].1 - logit <= 5.)
+            {
+                return None;
+            }
+            let i = TEMPLATES.binary_search_by_key(&ch, |t| t.ch).ok()?;
+            Some((ch, usize::from(TEMPLATES[i].strokes) == ink.len()))
+        })
+        .collect();
+    Recognition {
+        scores,
+        signature,
+        close_matches,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Approximate pen paths for a wide 門 with a compact 耳 below it.
+    fn handwritten_hear() -> Ink {
+        let strokes: &[&[(i32, i32)]] = &[
+            &[(69, 91), (69, 152), (63, 232), (63, 298)],
+            &[
+                (78, 91),
+                (79, 87),
+                (96, 80),
+                (127, 75),
+                (153, 74),
+                (168, 77),
+                (166, 98),
+                (151, 164),
+            ],
+            &[(86, 135), (89, 131), (106, 129), (135, 129), (151, 133)],
+            &[(77, 182), (108, 181), (142, 182)],
+            &[(204, 85), (194, 129), (193, 163)],
+            &[
+                (206, 99),
+                (217, 93),
+                (238, 91),
+                (269, 93),
+                (279, 98),
+                (286, 108),
+                (288, 156),
+                (283, 195),
+                (272, 253),
+                (263, 285),
+                (253, 299),
+                (233, 274),
+            ],
+            &[(213, 129), (222, 126), (237, 126), (253, 130)],
+            &[(211, 172), (245, 170), (273, 174)],
+            &[(111, 207), (115, 205), (195, 204), (220, 201), (229, 197)],
+            &[(135, 216), (138, 258)],
+            &[(202, 215), (201, 258), (196, 293)],
+            &[(141, 231), (174, 224), (210, 220)],
+            &[(144, 246), (170, 242), (182, 243)],
+            &[(110, 269), (136, 266), (189, 255), (213, 252), (247, 252)],
+        ];
+        strokes
+            .iter()
+            .map(|path| {
+                path.iter()
+                    .map(|&(x, y)| pos2(x as f32 / 350., y as f32 / 350.))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quiz_distinguishes_compact_ear_from_similar_gate_characters() {
+        let profile = Profile::default();
+        let ink = handwritten_hear();
+        for level in [Stabilizer::Off, Stabilizer::Light, Stabilizer::Strong] {
+            let smoothed = ink.iter().map(|stroke| level.smooth(stroke)).collect();
+            let result = recognize(&smoothed);
+            assert_eq!(result.quiz_guess(&profile), Some('聞'), "{level:?}");
+        }
+        let result = recognize(&ink);
+        let mut personal = Profile::default();
+        personal.learn([result.example('間')]);
+        assert_eq!(result.quiz_guess(&personal), Some('間'));
+        for ch in "聞閏間問開日目本木".chars() {
+            let result = recognize(&template_ink(ch));
+            assert_eq!(result.quiz_guess(&profile), Some(ch));
+        }
+    }
+
+    fn template_ink(ch: char) -> Ink {
+        let template = TEMPLATES.iter().find(|t| t.ch == ch).unwrap();
+        let mut paths = template.paths;
+        read_paths(&mut paths, template.strokes)
+    }
 
     fn candidates(ink: &Ink) -> Vec<char> {
         recognize(ink).ranked(&Profile::default(), None, None)
@@ -494,6 +641,7 @@ mod tests {
         let result = Recognition {
             scores: BTreeMap::from([('㐬', 0.9), ('本', 0.8)]),
             signature: [1; 4],
+            ..Default::default()
         };
         assert_eq!(result.ranked(&profile, None, None)[0], '㐬');
         assert_eq!(result.ranked(&profile, Some('日'), None)[0], '本');

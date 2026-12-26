@@ -3,19 +3,11 @@ use super::*;
 use crate::handwriting::Ink;
 
 static CURVES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/curves.bin"));
-const INDEX: &[[u8; 8]] = include_bytes!(concat!(env!("OUT_DIR"), "/curves.index"))
-    .as_chunks::<8>()
-    .0;
 
 /// Only sample a character when its preview opens. The guide and moving
 /// pen share the same samples, including the original joins between cubics.
 pub(super) fn stroke_order(ch: char) -> Option<impl FnOnce() -> Ink> {
-    let i = INDEX
-        .binary_search_by_key(&(ch as u32), |row| {
-            u32::from_le_bytes(row[..4].try_into().unwrap())
-        })
-        .ok()?;
-    let offset = u32::from_le_bytes(INDEX[i][4..].try_into().unwrap()) as usize;
+    let offset = crate::handwriting::curve_offset(ch)?;
     Some(move || {
         let mut data = &CURVES[offset + 1..];
         let mut paths = Vec::with_capacity(CURVES[offset] as usize);
@@ -189,7 +181,8 @@ impl Preview {
             self.playing = false;
         }
         let ctx = ui.ctx().clone();
-        let key = |k| ctx.input(|i| i.key_pressed(k));
+        let enabled = ui.is_enabled();
+        let key = |k| enabled && ctx.input(|i| i.key_pressed(k));
         let play = if self.playing {
             "Pause"
         } else if self.position == count {
@@ -342,56 +335,62 @@ impl App {
         let frame = Frame::new().fill(WHITE).inner_margin(22).corner_radius(16);
         let modal =
             dialogs::animated_modal(ctx, Id::unique("stroke order"), frame, progress, |ui| {
-                let side = (ctx.content_rect().height() - 190.).clamp(280., 350.);
-                ui.set_width(side + 276.);
-                let head = row(ui, 38.);
-                text(
-                    ui,
-                    head.left_center(),
-                    &format!("Stroke order  ·  {}", preview.ch),
-                    bold(23.),
-                    INK,
-                );
-                let close = button(
-                    ui,
-                    rect(head.right_top() - vec2(36., 0.), 36., 36.),
-                    "",
-                    Some(Icon::Close),
-                    Plain,
-                );
-                ui.add_space(14.);
-                let area = row(ui, side);
-                preview.advance(ui.input(|i| i.time));
-                preview.controls(ui, rect(area.right_center() - vec2(250., 136.), 250., 272.));
-                preview.draw(ui, rect(area.min, side, side));
-                ui.add_space(12.);
-                let foot = row(ui, 22.);
-                text(
-                    ui,
-                    foot.left_center(),
-                    "KanjiVG · Ulrich Apel · CC BY-SA 3.0",
-                    font(13.),
-                    MUTED,
-                );
-                ui.painter().text(
-                    foot.right_center(),
-                    egui::Align2::RIGHT_CENTER,
-                    "Space to play or pause   ·   ← → to step",
-                    font(13.),
-                    MUTED,
-                );
-                close
+                preview.body(ui)
             });
         if !modal.inner && !modal.should_close() {
-            if preview.playing {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            }
             self.dialog = Some(Dialog::Strokes(preview));
         } else if let Some(charts) = preview.return_to {
             self.open(Dialog::Charts(*charts));
             ctx.request_repaint();
         }
         modal.response.layer_id
+    }
+}
+
+impl Preview {
+    pub(super) fn body(&mut self, ui: &mut Ui) -> bool {
+        if self.playing {
+            ui.ctx().request_repaint();
+        }
+        let side = (ui.ctx().content_rect().height() - 190.).clamp(280., 350.);
+        ui.set_width(side + 276.);
+        let head = row(ui, 38.);
+        text(
+            ui,
+            head.left_center(),
+            &format!("Stroke order  ·  {}", self.ch),
+            bold(23.),
+            INK,
+        );
+        let close = button(
+            ui,
+            rect(head.right_top() - vec2(36., 0.), 36., 36.),
+            "",
+            Some(Icon::Close),
+            Plain,
+        );
+        ui.add_space(14.);
+        let area = row(ui, side);
+        self.advance(ui.input(|i| i.time));
+        self.controls(ui, rect(area.right_center() - vec2(250., 136.), 250., 272.));
+        self.draw(ui, rect(area.min, side, side));
+        ui.add_space(12.);
+        let foot = row(ui, 22.);
+        text(
+            ui,
+            foot.left_center(),
+            "KanjiVG · Ulrich Apel · CC BY-SA 3.0",
+            font(13.),
+            MUTED,
+        );
+        ui.painter().text(
+            foot.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            "Space to play or pause   ·   ← → to step",
+            font(13.),
+            MUTED,
+        );
+        close
     }
 }
 
@@ -434,7 +433,7 @@ mod tests {
     #[test]
     fn preview_covers_all_recognizer_strokes() {
         let mut bytes = include_bytes!(concat!(env!("OUT_DIR"), "/strokes.bin")).as_slice();
-        for row in INDEX {
+        for row in crate::handwriting::CURVE_INDEX {
             assert_eq!(row[..4], bytes[..4]);
             let ch = char::from_u32(u32::from_le_bytes(row[..4].try_into().unwrap())).unwrap();
             let paths = stroke_order(ch).unwrap()();

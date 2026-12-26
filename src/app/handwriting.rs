@@ -4,6 +4,196 @@ use crate::handwriting::{Example, Ink, Profile, Recognition, Stabilizer, recogni
 use egui::{Event, PointerButton, Sense};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+// Only the current question keeps its ink. No candidate list or learning
+// samples are exposed to the dictionary from practice.
+pub(super) struct Writing {
+    pad: Pad,
+    checking: bool,
+    guess: Option<char>,
+}
+
+impl Writing {
+    pub(super) fn new(ctx: &Context) -> Self {
+        Self {
+            pad: Pad::with_worker(ctx, String::new()),
+            checking: false,
+            guess: None,
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        q: &crate::quiz::Question,
+        profile: &Profile,
+        keyboard: bool,
+        active: bool,
+    ) -> quiz_view::Action {
+        use quiz_view::{Action as QuizAction, centered};
+        let ch = q.id.chars().next().unwrap();
+        let k = crate::kanji::kanji(ch).unwrap();
+        let picked = q.pick.is_some();
+        let side = (ui.ctx().content_rect().height() - 360.)
+            .clamp(220., 350.)
+            .min(ui.available_width() * 0.44);
+        let body = row(ui, side + 86.);
+        let clue_card = rect(body.min, body.width() - side - 56., body.height());
+        quiz_view::prompt_card(ui, clue_card);
+        panel(
+            ui,
+            rect(
+                body.right_top() - vec2(side + 40., 0.),
+                side + 40.,
+                body.height(),
+            ),
+        );
+        let canvas = rect(body.right_top() + vec2(-side - 20., 20.), side, side);
+        let left = rect(body.min + vec2(16., 20.), clue_card.width() - 32., side);
+        let c = left.center();
+        let band = |dy: f32, h: f32| rect(pos2(left.left(), c.y + dy - h / 2.), left.width(), h);
+        let tools = rect(canvas.left_bottom() + vec2(0., 10.), side, 38.);
+        let pad = &mut self.pad;
+        if picked || !active || self.checking {
+            pad.paint(ui, canvas);
+        } else {
+            pad.canvas(ui, canvas, profile.stabilizer);
+        }
+        ui.add_space(if quiz_view::compact(ui) { 9. } else { 14. });
+        if picked {
+            let open = hit(ui, left).on_hover_text("Open word page");
+            center(ui, c - vec2(0., 89.), "Correct kanji", bold(16.), RED);
+            center(ui, c - vec2(0., 28.), &q.id, jp(70.), INK);
+            centered(ui, band(41., 38.), &q.clue(), bold(21.), INK);
+            centered(
+                ui,
+                band(84., 37.),
+                &format!("{}    {}", q.word.term, q.word.reading),
+                font(18.),
+                MUTED,
+            );
+            if let Some(guess) = self.guess {
+                center(
+                    ui,
+                    tools.center() - vec2(24., 0.),
+                    "Recognized as",
+                    bold(15.),
+                    MUTED,
+                );
+                center(
+                    ui,
+                    tools.center() + vec2(60., 0.),
+                    &guess.to_string(),
+                    jp(32.),
+                    INK,
+                );
+            } else {
+                centered(ui, tools, "No answer submitted", bold(17.), INK);
+            }
+            if open.clicked() {
+                return QuizAction::Open(Box::new(q.word.clone()));
+            }
+            if button(
+                ui,
+                Rect::from_center_size(pos2(c.x, tools.center().y), vec2(156., 38.)),
+                "Stroke order",
+                Some(Icon::Pen),
+                Outline,
+            ) {
+                return QuizAction::Strokes(ch);
+            }
+            return QuizAction::None;
+        }
+        let readings =
+            k.on.iter()
+                .take(2)
+                .chain(k.kun.iter().take(2))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+        center(ui, c - vec2(0., 90.), q.prompt(), bold(17.), RED);
+        centered(ui, band(-44., 54.), &q.clue(), title(28.), INK);
+        centered(ui, band(3., 40.), &readings, font(19.), MUTED);
+        let mask = q.word.term.replace(ch, "□");
+        let context = format!("{mask}    {}", q.word.reading.replace(ch, "□"));
+        centered(ui, band(66., 48.), &context, jp(24.), INK);
+        let n = pad.ink.len();
+        let count = if k.strokes == 1 {
+            "1 stroke".to_owned()
+        } else {
+            format!("{} strokes", k.strokes)
+        };
+        let counter = Rect::from_center_size(pos2(c.x, tools.center().y), vec2(130., 34.));
+        ui.painter().rect_filled(counter, 17, rgb(237, 242, 245));
+        center(
+            ui,
+            counter.center(),
+            &format!("{n} / {count}"),
+            bold(15.),
+            INK,
+        );
+        let half = (side - 8.) * 0.5;
+        if !self.checking {
+            if button(
+                ui,
+                rect(tools.min, half, 38.),
+                "Undo",
+                Some(Icon::Back),
+                Outline,
+            ) {
+                pad.truncate(n.saturating_sub(1));
+            }
+            if button(
+                ui,
+                rect(tools.min + vec2(half + 8., 0.), half, 38.),
+                "Clear pad",
+                None,
+                Outline,
+            ) {
+                pad.truncate(0);
+            }
+        }
+        let bar = row(ui, 46.);
+        if button(ui, rect(bar.min, 96., 44.), "Skip", Some(Icon::Next), Plain) {
+            return QuizAction::Skip;
+        }
+        let check = rect(bar.right_top() - vec2(174., 0.), 174., 44.);
+        if !self.checking {
+            if button(
+                ui,
+                rect(check.min - vec2(144., 0.), 132., 44.),
+                "I don’t know",
+                None,
+                Plain,
+            ) {
+                return QuizAction::Grade(false);
+            }
+            if !pad.ink.is_empty() && !pad.drawing {
+                self.checking = button(ui, check, "Check answer", None, Primary)
+                    || keyboard && quiz_view::pressed(ui, Key::Enter);
+                if self.checking {
+                    pad.refresh();
+                }
+            } else {
+                ui.painter().rect_filled(check, 8, LINE);
+                center(ui, check.center(), "Check answer", bold(16.), MUTED);
+            }
+        }
+        if self.checking {
+            pad.poll();
+            if pad.failed {
+                return QuizAction::RecognitionFailed;
+            }
+            if pad.pending.is_none() {
+                self.guess = pad.recognition.as_ref().and_then(|r| r.quiz_guess(profile));
+                return QuizAction::Checked(self.guess == Some(ch));
+            }
+            ui.painter().rect_filled(check, 8, LINE);
+            center(ui, check.center(), "Checking…", bold(16.), MUTED);
+        }
+        QuizAction::None
+    }
+}
+
 pub(super) struct Pad {
     draft: String,
     // Original points stay in the open pad so switching strength is reversible.
@@ -135,6 +325,10 @@ impl Pad {
 
     pub(super) fn new(ctx: &Context, draft: String) -> Self {
         input::reset(ctx);
+        Self::with_worker(ctx, draft)
+    }
+
+    fn with_worker(ctx: &Context, draft: String) -> Self {
         let (jobs, rx) = mpsc::channel::<(Ink, Sender<Recognition>)>();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -167,7 +361,9 @@ impl Pad {
     fn truncate(&mut self, count: usize) {
         self.raw.truncate(count);
         self.ink.truncate(count);
-        self.refresh();
+        self.drawing = false;
+        self.pending = None;
+        self.recognition = None;
     }
 
     fn refresh(&mut self) {
@@ -240,7 +436,9 @@ impl Pad {
         ui.add_space(14.);
         let body = row(ui, side);
         let canvas = rect(body.min, side, side);
-        self.canvas(ui, canvas, profile.stabilizer);
+        if self.canvas(ui, canvas, profile.stabilizer) {
+            self.refresh();
+        }
         let grid = canvas.translate(vec2(side + 24., 0.));
         self.candidates(ui, grid, profile);
 
@@ -255,6 +453,7 @@ impl Pad {
             Outline,
         ) {
             self.truncate(self.ink.len().saturating_sub(1));
+            self.refresh();
         }
         if button(
             ui,
@@ -288,7 +487,7 @@ impl Pad {
         action
     }
 
-    fn canvas(&mut self, ui: &mut Ui, r: Rect, mode: Stabilizer) {
+    fn canvas(&mut self, ui: &mut Ui, r: Rect, mode: Stabilizer) -> bool {
         ui.interact(r, Id::unique("ink canvas"), Sense::drag())
             .on_hover_cursor(egui::CursorIcon::Crosshair);
         // Keep all pointer samples between redraws, including very fast strokes
@@ -304,7 +503,11 @@ impl Pad {
                         button: PointerButton::Primary,
                         ..
                     } => {
-                        if pressed && r.contains(pos) && self.raw.len() < 64 {
+                        if pressed
+                            && r.contains(pos)
+                            && ui.clip_rect().contains(pos)
+                            && self.raw.len() < 64
+                        {
                             self.raw.push(vec![]);
                             self.drawing = true;
                             changed = true;
@@ -336,9 +539,13 @@ impl Pad {
         });
         if changed {
             self.filter_from(first, mode);
-            self.refresh();
         }
-        let painter = ui.painter().with_clip_rect(r);
+        self.paint(ui, r);
+        changed
+    }
+
+    fn paint(&self, ui: &Ui, r: Rect) {
+        let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         painter.rect(
             r,
             10,
@@ -370,7 +577,7 @@ impl Pad {
         }
     }
 
-    fn candidates(&mut self, ui: &mut Ui, grid: Rect, profile: &Profile) {
+    fn poll(&mut self) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(recognition) => {
@@ -384,6 +591,10 @@ impl Pad {
                 Err(TryRecvError::Empty) => {}
             }
         }
+    }
+
+    fn candidates(&mut self, ui: &mut Ui, grid: Rect, profile: &Profile) {
+        self.poll();
         let matches = self
             .recognition
             .as_ref()

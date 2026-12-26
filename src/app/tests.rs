@@ -75,6 +75,80 @@ fn visible_text(output: &egui::FullOutput, label: &str) -> Option<Rect> {
 }
 
 #[test]
+fn incremental_paint_matches_full_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
+    let mut painter = crate::paint::Painter::default();
+    let mut reference = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
+    for scale in [1., 1.25, 1.5] {
+        let width = (1180. * scale) as usize;
+        let height = (780. * scale) as usize;
+        let mut expected = vec![0u32; width * height];
+        let mut actual = expected.clone();
+        for i in 0..18 {
+            if i == 11 {
+                app.open(Dialog::About);
+            }
+            if i == 15 {
+                app.dialog = None;
+                app.searched = "test".into();
+            }
+            let pos = match i {
+                2..=4 => pos2(490., 35.),
+                5..=7 => pos2(580., 195.),
+                8..=10 => pos2(950., 430.),
+                _ => pos2(2., 2.),
+            };
+            let mut input = RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 1180., 780.)),
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut out = ctx.run_ui(input, |ui| app.ui(ui));
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            reference.render(
+                &mut BufferMutRef::new(bytemuck::cast_slice_mut(&mut expected), width, height),
+                &meshes,
+                &out.textures_delta,
+                scale,
+            );
+            if i == 10 {
+                actual.fill(0xdeadbeef);
+            }
+            painter.paint(
+                &mut BufferMutRef::new(bytemuck::cast_slice_mut(&mut actual), width, height),
+                i != 0 && i != 10,
+                meshes,
+                &out.textures_delta,
+                scale,
+                app.banner_id(),
+            );
+            out.textures_delta.clear();
+            if let Some(n) = actual
+                .iter()
+                .zip(&expected)
+                .position(|(a, b)| *a != b & 0xffffff)
+            {
+                panic!(
+                    "scale {scale}, frame {i}, ({}, {}) got {:x}, expected {:x}",
+                    n % width,
+                    n / width,
+                    actual[n],
+                    expected[n]
+                );
+            }
+        }
+        app.clear();
+    }
+}
+
+#[test]
 fn dialogs_scale_and_fade_over_half_a_second() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -170,6 +244,10 @@ fn dialogs_scale_and_fade_over_half_a_second() {
 }
 
 fn draw_stroke(ctx: &Context, app: &mut App, points: &[(f32, f32)]) {
+    frame(ctx, app, 1180, 780, stroke_events(ctx, points));
+}
+
+fn stroke_events(ctx: &Context, points: &[(f32, f32)]) -> Vec<Event> {
     let r = ctx.read_response(Id::unique("ink canvas")).unwrap().rect;
     let at = |(x, y)| r.min + vec2(x, y) * r.width();
     let press = |pos, pressed| Event::PointerButton {
@@ -182,7 +260,7 @@ fn draw_stroke(ctx: &Context, app: &mut App, points: &[(f32, f32)]) {
     let mut events = vec![Event::PointerMoved(start), press(start, true)];
     events.extend(points.iter().map(|p| Event::PointerMoved(at(*p))));
     events.push(press(at(*points.last().unwrap()), false));
-    frame(ctx, app, 1180, 780, events);
+    events
 }
 
 fn label_position(ctx: &Context, app: &mut App, label: &str) -> Pos2 {
@@ -548,8 +626,11 @@ fn conjugations_open_search_and_close() {
     assert_eq!(app.trail.len(), 1);
 }
 
+// Parallel debug tests share the dictionary and sentence analysis workers.
+const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn wait_for_analysis(ctx: &Context, app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ANALYSIS_TIMEOUT;
     loop {
         if app.sentence_links.prepare(ctx, &app.searched) && app.lookup.poll() {
             return;
@@ -567,7 +648,7 @@ fn pin_from_english_sentence_search_reopens_offline() {
     app.query = "White clouds float in the blue sky #sentences".into();
     app.search(&ctx);
     let sentence = "青空に白い雲が浮かんでいる。";
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ANALYSIS_TIMEOUT;
     while !app.lookup.poll() || !app.sentence_links.prepare(&ctx, sentence) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
@@ -702,6 +783,13 @@ fn render() {
         ("listening", 1180, 780),
         ("kanji", 760, 740),
         ("quiz", 1180, 780),
+        ("quiz_answer", 760, 540),
+        ("quiz_results", 1180, 780),
+        ("quiz_lists", 1180, 780),
+        ("quiz_lists_small", 760, 540),
+        ("writing", 760, 540),
+        ("writing_answer", 760, 540),
+        ("writing_large", 1180, 780),
         ("save", 1180, 780),
         ("kanji_search", 760, 650),
         ("stroke_order", 760, 540),
@@ -818,6 +906,36 @@ fn render() {
                 }
                 app.go(Page::Dashboard);
             }
+            "quiz_answer" => {
+                let q = &mut app.quiz.as_mut().unwrap().questions[0];
+                q.pick = Some(q.answer);
+                q.feedback = "Next review tomorrow".into();
+            }
+            "quiz_results" => {
+                let quiz = app.quiz.as_mut().unwrap();
+                quiz.index = quiz.questions.len();
+                for (i, q) in quiz.questions.iter_mut().enumerate() {
+                    q.pick = Some(if i < 2 { (q.answer + 1) % 4 } else { q.answer });
+                }
+            }
+            "quiz_lists" | "quiz_lists_small" => {
+                app.quiz = None;
+                app.skill = Skill::Handwriting;
+            }
+            "writing" => app.start(1),
+            "writing_large" => {
+                app.start(0);
+                let questions = &mut app.quiz.as_mut().unwrap().questions;
+                let book = questions.iter().position(|q| q.id == "本").unwrap();
+                questions.swap(0, book);
+            }
+            "writing_answer" => {
+                let quiz = app.quiz.as_mut().unwrap();
+                quiz.questions[0].pick = Some(0);
+                quiz.questions[0].feedback = "Next review in 10 minutes".into();
+                quiz.correction =
+                    Some(crate::learning::Correction::new(None, chrono::Local::now()));
+            }
             "listening" | "kanji" | "quiz" => {
                 app.skill = match name {
                     "listening" => Skill::Listening,
@@ -861,8 +979,27 @@ fn render() {
             _ => {}
         }
         let mut pixels = vec![[0u8; 4]; width * height];
-        for _ in 0..if name == "save" { 15 } else { 3 } {
-            let mut out = render_frame(&ctx, &mut app, width, height, vec![]);
+        for frame_index in 0..if name == "save" { 15 } else { 3 } {
+            let mut events = Vec::new();
+            if name == "writing_large" && frame_index == 1 {
+                for path in strokes::stroke_order('本').unwrap()() {
+                    let points: Vec<_> = path.iter().map(|p| (p.x / 109., p.y / 109.)).collect();
+                    events.extend(stroke_events(&ctx, &points));
+                }
+            }
+            let mut out = render_frame(&ctx, &mut app, width, height, events);
+            if frame_index == 2 {
+                let label = match name {
+                    "writing_large" => Some("5 / 5 strokes"),
+                    "writing_answer" | "quiz_answer" => Some("Space or Enter"),
+                    "quiz_lists_small" => Some("Handwriting"),
+                    "writing" => Some("Check answer"),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    assert!(visible_text(&out, label).unwrap().bottom() < height as f32);
+                }
+            }
             let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
             renderer.render(
                 &mut BufferMutRef::new(&mut pixels, width, height),
@@ -1055,7 +1192,7 @@ fn example_sentence_speakers_are_clickable() {
     app.library.animations = false;
     set_animations(&ctx, false);
     frame(&ctx, &mut app, 1180, 780, vec![]);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + ANALYSIS_TIMEOUT;
     let sentence = loop {
         let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
         output.textures_delta.clear();
@@ -1082,11 +1219,11 @@ fn example_sentence_speakers_are_clickable() {
     };
     click(&ctx, &mut app, sentence.right() + 19., sentence.center().y);
     assert!(
-        app.toast
-            .as_ref()
-            .is_some_and(|(message, _)| message.contains("Sentence playback requires"))
+        app.toasts
+            .last()
+            .is_some_and(|(message, _, _)| message.contains("Sentence playback requires"))
     );
-    app.toast = None;
+    app.toasts.clear();
     app.show_word(crate::reference::local_matches("食べる").remove(0));
     frame(&ctx, &mut app, 1180, 780, vec![]);
     let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
@@ -1094,9 +1231,9 @@ fn example_sentence_speakers_are_clickable() {
     let sentence = visible_text(&output, "もっと果物を食べるべきです。").unwrap();
     click(&ctx, &mut app, sentence.right() + 19., sentence.center().y);
     assert!(
-        app.toast
-            .as_ref()
-            .is_some_and(|(message, _)| message.contains("Sentence playback requires"))
+        app.toasts
+            .last()
+            .is_some_and(|(message, _, _)| message.contains("Sentence playback requires"))
     );
     assert!(app.pronunciation.is_none());
 }
@@ -1116,7 +1253,7 @@ fn example_sentence_particle_and_honorific_previews() {
     app.search(&ctx);
     wait_for_analysis(&ctx, &mut app);
     let sentence = "日本語がお上手ですね。";
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANALYSIS_TIMEOUT;
     while !app.sentence_links.prepare(&ctx, sentence) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
@@ -1184,7 +1321,7 @@ fn featured_sentence_word_preview_and_navigation() {
         780,
         vec![Event::PointerMoved(pointer)],
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + ANALYSIS_TIMEOUT;
     loop {
         let mut output = render_frame(&ctx, &mut app, 1180, 780, vec![]);
         output.textures_delta.clear();
@@ -1296,9 +1433,10 @@ fn make_list_and_finish_quiz() {
     click(&ctx, &mut app, 580., 507.);
     click(&ctx, &mut app, 1070., 171.);
     let answer = app.quiz.as_ref().unwrap().questions[0].answer;
-    click(&ctx, &mut app, 510., 405. + 67. * answer as f32);
+    let label = app.quiz.as_ref().unwrap().questions[0].choices[answer].clone();
+    click_text(&ctx, &mut app, &label);
     assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
-    click(&ctx, &mut app, 1060., 668.);
+    click_text(&ctx, &mut app, "See results");
     let saved = Library::load(&path).unwrap();
     assert_eq!((saved.quizzes, saved.correct, saved.answered), (1, 1, 1));
     assert_eq!(saved.lists[0].words[0].meanings[0], "A dog");
@@ -1513,6 +1651,97 @@ fn legacy_library_daily_review_and_partial_quiz_persist() {
     );
 }
 
+fn quiz_key(ctx: &Context, app: &mut App, key: Key) {
+    let events = [true, false].map(|pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    frame(ctx, app, 1180, 780, events.into());
+}
+
+#[test]
+fn handwriting_quiz_recognizes_ink_and_retries_with_a_clean_pad() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
+    set_animations(&ctx, false);
+    app.library.lists.truncate(1);
+    app.library.lists[0].words = vec![Word::new("十", "じゅう", "Ten", "")];
+    app.go(Page::Quiz);
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Handwriting");
+    click_text(&ctx, &mut app, "Everyday Japanese");
+    let mut out = render_frame(&ctx, &mut app, 1180, 780, vec![]);
+    assert!(visible_text(&out, "十").is_none());
+    assert!(visible_text(&out, "Write the kanji").is_some());
+    out.textures_delta.clear();
+    click_text(&ctx, &mut app, "Check answer");
+    quiz_key(&ctx, &mut app, Key::Space);
+    assert!(app.library.learning.history.is_empty());
+    let horizontal = &[(0.1, 0.45), (0.9, 0.43)];
+    let vertical = &[(0.52, 0.1), (0.48, 0.9)];
+    draw_stroke(&ctx, &mut app, horizontal);
+    click_text(&ctx, &mut app, "Undo");
+    label_position(&ctx, &mut app, "0 / 2 strokes");
+    draw_stroke(&ctx, &mut app, horizontal);
+    click_text(&ctx, &mut app, "Clear pad");
+    label_position(&ctx, &mut app, "0 / 2 strokes");
+    let wait = |app: &mut App| {
+        let start = Instant::now();
+        while app.quiz.as_ref().unwrap().questions[0].pick.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(15));
+            frame(&ctx, app, 1180, 780, vec![]);
+        }
+    };
+    draw_stroke(&ctx, &mut app, horizontal);
+    click_text(&ctx, &mut app, "Check answer");
+    wait(&mut app);
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 0);
+    label_position(&ctx, &mut app, "Count as correct");
+    quiz_key(&ctx, &mut app, Key::Space);
+    assert!(app.quiz_pad.is_none());
+    click_text(&ctx, &mut app, "Retry missed");
+    label_position(&ctx, &mut app, "0 / 2 strokes");
+    draw_stroke(&ctx, &mut app, horizontal);
+    draw_stroke(&ctx, &mut app, vertical);
+    quiz_key(&ctx, &mut app, Key::Enter);
+    wait(&mut app);
+    assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
+    click_text(&ctx, &mut app, "Stroke order");
+    assert!(matches!(app.dialog, Some(Dialog::Strokes(_))));
+    quiz_key(&ctx, &mut app, Key::Space);
+    assert_eq!(app.quiz.as_ref().unwrap().index, 0);
+    quiz_key(&ctx, &mut app, Key::Escape);
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    quiz_key(&ctx, &mut app, Key::Space);
+    let saved = Library::load(&app.path).unwrap();
+    assert_eq!((saved.quizzes, saved.correct, saved.answered), (2, 1, 2));
+    assert_eq!(saved.handwriting.len(), 0);
+    let counts = &saved.learning.get(Skill::Handwriting, "十").unwrap().counts;
+    assert_eq!((counts.correct, counts.answered), (1, 2));
+}
+
+#[test]
+fn space_continues_graded_sentences_without_playback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = sentence_app(&ctx, tmp.path().join("test.json"));
+    click_text(&ctx, &mut app, "Comprehension");
+    click_text(&ctx, &mut app, "Think of a translation or type one here");
+    quiz_key(&ctx, &mut app, Key::Space);
+    assert!(app.pronunciation.is_none());
+    assert_eq!(app.quiz.as_ref().unwrap().index, 0);
+    click_text(&ctx, &mut app, "Show answer");
+    click_text(&ctx, &mut app, "2   Got it");
+    quiz_key(&ctx, &mut app, Key::Space);
+    assert!(app.pronunciation.is_none());
+    assert_eq!(app.library.quizzes, 1);
+}
+
 fn listening_quiz(ctx: &Context, path: PathBuf) -> App {
     let mut app = test_app(ctx, path);
     app.library.lists.truncate(1);
@@ -1551,6 +1780,9 @@ fn listening_requires_success_and_skip_does_not_grade() {
     click_text(&ctx, &mut app, "Cat");
     assert_eq!(app.quiz.as_ref().unwrap().score(), 1);
     assert_eq!(app.library.learning.cards[&Skill::Listening].len(), 1);
+    quiz_key(&ctx, &mut app, Key::Space);
+    assert!(app.pronunciation.is_none());
+    assert_eq!(app.library.quizzes, 1);
 }
 
 #[cfg(windows)]
