@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 
 fn count(n: usize) -> String {
     if n == 1 {
@@ -366,6 +366,8 @@ impl App {
         );
         ui.add_space(16.);
         self.list_cards(ui, false);
+        ui.add_space(20.);
+        self.jlpt_decks(ui);
     }
 
     pub(super) fn list_cards(&mut self, ui: &mut Ui, quiz: bool) {
@@ -475,13 +477,15 @@ impl App {
         ui.add_space(20.);
         let bar = row(ui, 42.);
         self.skill_picker(ui, bar);
-        edit(
+        if edit(
             ui,
             rect(bar.min, 320., 42.),
             "filter",
             &mut self.filter,
             "Filter words in this list",
-        );
+        ).changed() {
+            self.list_page = 0;
+        }
         text(
             ui,
             bar.left_center() + vec2(340., 0.),
@@ -490,17 +494,25 @@ impl App {
             MUTED,
         );
         ui.add_space(20.);
+        const PAGE_SIZE: usize = 25;
         let query = self.filter.trim().to_lowercase();
-        let mut shown = 0;
-        for n in 0..self.library.lists[i].words.len() {
-            let w = &self.library.lists[i].words[n];
-            if !query.is_empty() && !w.matches(&query) {
-                continue;
-            }
-            shown += 1;
-            ui.push_id(n, |ui| self.word_row(ui, n, Some(i)));
+        let matches: Vec<_> = self.library.lists[i].words.iter().enumerate()
+            .filter(|(_, word)| query.is_empty() || word.matches(&query))
+            .map(|(index, _)| index)
+            .collect();
+        let pages = matches.len().div_ceil(PAGE_SIZE);
+        self.list_page = self.list_page.min(pages.saturating_sub(1));
+        if pages > 1 {
+            self.list_navigation(ui, pages, bar);
         }
-        if shown == 0 {
+        for &index in matches.iter().skip(self.list_page * PAGE_SIZE).take(PAGE_SIZE) {
+            ui.push_id(index, |ui| self.word_row(ui, index, Some(i)));
+        }
+        if pages > 1 {
+            self.list_navigation(ui, pages, bar);
+        }
+        if matches.is_empty() {
+
             let r = row(ui, 125.);
             panel(ui, r);
             center(
@@ -516,6 +528,22 @@ impl App {
             );
         }
     }
+
+    fn list_navigation(&mut self, ui: &mut Ui, pages: usize, bar: Rect) {
+        let line = row(ui, 48.);
+        center(ui, line.center(), &format!("Page {} of {pages}", self.list_page + 1), font(16.), MUTED);
+        let previous = rect(line.left_top(), 110., 38.);
+        let next = rect(line.right_top() - vec2(110., 0.), 110., 38.);
+        if self.list_page > 0 && button(ui, previous, "Previous", None, Outline) {
+            self.list_page -= 1;
+        } else if self.list_page + 1 < pages && button(ui, next, "Next", None, Outline) {
+            self.list_page += 1;
+        } else {
+            return;
+        }
+        ui.scroll_to_rect(bar, Some(egui::Align::TOP));
+    }
+
     fn skill_picker(&mut self, ui: &mut Ui, r: Rect) {
         ui.scope_builder(
             UiBuilder::new().max_rect(rect(r.right_center() - vec2(212., 18.), 212., 36.)),

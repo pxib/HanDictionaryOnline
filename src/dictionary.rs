@@ -497,3 +497,21 @@ mod tests {
         );
     }
 }
+pub fn frequency_rank(term: &str) -> Option<usize> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static RANKS: OnceLock<HashMap<&str, usize>> = OnceLock::new();
+    let ranks = RANKS.get_or_init(|| {
+        include_str!("../assets/ja_50k.txt")
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let (spelling, _) = line.rsplit_once(' ')?;
+                Some((spelling, index + 1))
+            })
+            .collect()
+    });
+    ranks.get(term).copied()
+}
+

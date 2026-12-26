@@ -1467,6 +1467,40 @@ pub fn hover_color(response: &Response, normal: Color32, highlight: Color32) -> 
         .lerp_to_gamma(INK, press * 0.12)
 }
 
+pub fn check_box(ui: &mut Ui, area: Rect, checked: &mut bool, label: &str, size: f32) -> Response {
+    let mut response = hit(ui, area);
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *checked, label)
+    });
+
+    let square = Rect::from_center_size(area.left_center() + vec2(10., 0.), Vec2::splat(20.));
+    if *checked {
+        let fill = hover_color(&response, RED, rgb(173, 52, 36));
+        ui.painter().rect_filled(square, 5, fill);
+        icon(ui, Icon::Check, square.center(), 17., WHITE);
+    } else {
+        ui.painter().rect(
+            square,
+            5,
+            hover_color(&response, WHITE, PALE),
+            Stroke::new(1.5, hover_color(&response, MUTED, RED)),
+            StrokeKind::Inside,
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            square.expand(3.), 7, Stroke::new(1., RED), StrokeKind::Outside,
+        );
+    }
+    let caption = Rect::from_min_max(area.min + vec2(28., 0.), area.max);
+    fit(ui, caption, label, font(size), INK);
+    response
+}
+
 pub fn hit(ui: &mut Ui, r: Rect) -> Response {
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);

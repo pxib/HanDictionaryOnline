@@ -7,7 +7,7 @@ use crate::{
 use super::quiz_view::Action;
 
 pub(super) fn check_toggle(ui: &mut Ui, area: Rect, enabled: &mut bool) -> bool {
-    ui.place(area, egui::Checkbox::new(enabled, egui::RichText::new("Automatic check").font(font(16.))))
+    check_box(ui, area, enabled, "Automatic check", 16.)
         .on_hover_text("Grade submitted sentence answers using the saved references. You can accept another valid answer.")
         .changed()
 }

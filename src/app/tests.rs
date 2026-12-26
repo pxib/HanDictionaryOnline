@@ -629,6 +629,37 @@ fn conjugations_open_search_and_close() {
 // Parallel debug tests share the dictionary and sentence analysis workers.
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub(super) const PASSAGES: [&str; 3] = [
+    "今日、今日の日本を支える技術について学んだ。工場では機械を動かすために油を注ぎ、休憩中には茶を注いだ。彼は空いた席に座り、空いた腹を満たした後、空を見上げた。",
+    "四月一日、七時四分に起きた彼は、一日中働いた。翌日の二日には二人で二本の酒を買い、八本の箸と六匹の魚を用意した。二十歳の弟は二十日まで滞在する予定だ。",
+    "傷が治った後、彼は国を治める方法を学んだ。生まれて初めて生の魚を食べ、生きた魚を観察した。人気のない神社で神主に会い、神々に供える供物を供えた。",
+];
+
+#[test]
+fn paste_and_analyze_multiple_paragraphs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
+    app.lookup.mode = search::Mode::Sentences;
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    ctx.memory_mut(|m| m.request_focus(Id::unique("query")));
+    frame(
+        &ctx,
+        &mut app,
+        1180,
+        780,
+        vec![Event::Paste(PASSAGES.join("\n\n"))],
+    );
+    assert_eq!(app.query, PASSAGES.join("  "));
+    app.search(&ctx);
+    wait_for_analysis(&ctx, &mut app);
+    let (range, word, reading) = app.sentence_links.vocabulary(&app.searched).last().unwrap();
+    assert_eq!(range.end, app.searched.chars().count() - 1);
+    assert_eq!(word.term, "供える");
+    assert_eq!(reading, "そなえた");
+    label_position(&ctx, &mut app, "Sentence breakdown");
+}
+
 fn wait_for_analysis(ctx: &Context, app: &mut App) {
     let deadline = Instant::now() + ANALYSIS_TIMEOUT;
     loop {

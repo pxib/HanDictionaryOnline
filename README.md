@@ -14,7 +14,7 @@ The local dictionary is optional. For offline dictionary searches and supplement
 4. Open **Quiz**, choose a skill and click a list, or choose **Learn 10 new** on **Dashboard**. For multiple choice, press **1–4** or click an answer. Once graded, press **Space** or **Enter** to continue or see results. Word quizzes use the first meaning, which you can customize with the pencil.
 5. Review the score and retry missed cards. Each answer updates your schedule immediately. Completed quizzes also update the totals on the Quiz page. **Resume quiz** returns to an unfinished session while Kotoba is open. Starting another quiz replaces that session.
 
-Three editable starter lists contain 45 words. The Dictionary homepage fetches a page of JLPT vocabulary from Jisho in the background. The UTC date determines the page and the word of the day. **Another word** cycles through the other entries in that batch. Matching example sentences appear when available in the optional local dictionary. If Jisho is unavailable, use **Retry** to try again.
+Three editable starter lists contain 45 words. Below your saved lists in **My lists**, choose **Download** for one level or **Download all** for all five [community JLPT vocabulary decks](https://github.com/lslab/jlpt-word-list) (N5 through N1). Kotoba saves them offline and skips matching list names. Select the list under **Quiz** to practice. The Dictionary homepage fetches a page of JLPT vocabulary from Jisho in the background. The UTC date determines the page and the word of the day. **Another word** cycles through the other entries in that batch. Matching example sentences appear when available in the optional local dictionary. If Jisho is unavailable, use **Retry** to try again.
 
 Inflected searches such as 取り戻せなかった show the matching dictionary form, grammatical analyses and conjugation chains at the bottom of the result card. The breakdown also appears when opening that result's word page.
 
@@ -30,7 +30,9 @@ Choose a tab under the search box. Switching tabs after a search looks up the sa
 
 Kanji and sentence searches run locally. For more examples, **Search Tatoeba** sends the Japanese query to Tatoeba. Switching to **Words** runs a regular Jisho lookup. Use **+** to pin a translated example for sentence practice.
 
-Sentence breakdowns show the kana for the form you entered. For example, **学校へ行った** shows **いった** and links to **行く**, while **実験を行った** shows **おこなった** and links to **行う**. The parser also uses context for greetings, time expressions, counters and particles. Ambiguous readings and names can still be incorrect.
+You can paste up to 500 characters into the search box. The offline parser compares possible word boundaries across the sentence. In **生のまま食べられる**, you can open **生**, **の**, **まま** and **食べられる** separately. The last one links to **食べる**.
+
+Sentence breakdowns show the kana for the form you entered. For example, **学校へ行った** shows **いった** and links to **行く**, while **実験を行った** shows **おこなった** and links to **行う**. For counts like **六匹**, the furigana covers the whole count (**ろっぴき**) and the link opens the counter (**匹**). Ambiguous readings and names can still be incorrect.
 
 ## Stroke order
 
@@ -157,3 +159,5 @@ See [reference data and attribution](assets/SOURCES.md) for KANJIDIC2, JMdict, T
 Online entries come from [Jisho](https://jisho.org/about), including [JMdict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) © Electronic Dictionary Research and Development Group. Condensed JMdict entries retain the [CC BY-SA 4.0 licence](https://creativecommons.org/licenses/by-sa/4.0/). See the [EDRDG licence and attribution statement](https://www.edrdg.org/edrdg/licence.html).
 
 The banner is an original generated illustration. The [artwork notes](assets/illustration.md) include the tool and prompt.
+Word pages show **Freq #** for exact spellings in the [Japanese subtitle frequency list](https://github.com/hermitdave/FrequencyWords/blob/master/content/2016/ja/ja_50k.txt). Rank 1 is the most frequent. Kotoba bundles the list for both Jisho and local searches. Different readings share a spelling’s rank, and words outside the list have no badge.
+

@@ -464,12 +464,12 @@ impl Pad {
         ) {
             self.truncate(0);
         }
-        let full = self.draft.chars().count() >= 100;
+        let full = self.draft.chars().count() >= input::QUERY_LIMIT;
         text(
             ui,
             pos2(grid.left(), tools.center().y),
             if full {
-                "100 characters · Select text to replace"
+                "Text full · Select text to replace"
             } else if profile.disabled {
                 "Offline recognition"
             } else {

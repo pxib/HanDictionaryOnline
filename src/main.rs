@@ -25,9 +25,10 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::WindowEvent,
+    event::{ElementState, KeyEvent, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    window::{Window, WindowId},
+    keyboard::{Key, NamedKey},
+    window::{Fullscreen, Window, WindowId},
 };
 
 struct Desktop {
@@ -194,6 +195,25 @@ impl ApplicationHandler<Instant> for Desktop {
         }
         match event {
             WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key: Key::Named(NamedKey::F11),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                is_synthetic: false,
+                ..
+            } => {
+                let fullscreen = view
+                    .window
+                    .fullscreen()
+                    .is_none()
+                    .then_some(Fullscreen::Borderless(None));
+                view.window.set_fullscreen(fullscreen);
+                view.window.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
                 self.frame_ready = next_frame(self.frame_ready, Instant::now(), self.interval);
                 view.draw(self.interval);

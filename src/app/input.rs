@@ -5,6 +5,8 @@ use egui::{
 };
 use std::ops::Range;
 
+pub(super) const QUERY_LIMIT: usize = 500;
+
 pub(super) enum Action {
     Stay,
     Cancel,
@@ -55,7 +57,7 @@ pub(super) fn insert(ctx: &Context, draft: &mut String, text: &str) -> Option<Ra
     let range = selection(ctx, len);
     let replaced = range.start.0..range.end.0;
     let added = text.chars().count();
-    if len - replaced.len() + added > 100 {
+    if len - replaced.len() + added > QUERY_LIMIT {
         return None;
     }
     draft.delete_char_range(range.clone());
@@ -81,7 +83,7 @@ pub(super) fn footer(ui: &mut Ui, draft: &mut String) -> Action {
         editor,
         TextEdit::singleline(draft)
             .id(draft_id())
-            .char_limit(100)
+            .char_limit(QUERY_LIMIT)
             .frame(Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .font(font(18.))
@@ -122,9 +124,9 @@ pub(super) fn footer(ui: &mut Ui, draft: &mut String) -> Action {
 #[test]
 fn inserts_whole_combinations_at_the_character_limit() {
     let ctx = Context::default();
-    let mut text = "あ".repeat(99);
+    let mut text = "あ".repeat(QUERY_LIMIT - 1);
     assert!(insert(&ctx, &mut text, "きゃ").is_none());
-    assert_eq!(text, "あ".repeat(99));
+    assert_eq!(text, "あ".repeat(QUERY_LIMIT - 1));
     let mut state = egui::text_edit::TextEditState::default();
     state
         .cursor
@@ -132,5 +134,5 @@ fn inserts_whole_combinations_at_the_character_limit() {
     state.store(&ctx, draft_id());
     assert_eq!(insert(&ctx, &mut text, "きゃ"), Some(1..2));
     assert!(text.starts_with("あきゃあ"));
-    assert_eq!(text.chars().count(), 100);
+    assert_eq!(text.chars().count(), QUERY_LIMIT);
 }

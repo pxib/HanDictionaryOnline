@@ -12,6 +12,7 @@ mod details;
 mod dialogs;
 mod handwriting;
 mod input;
+mod jlpt;
 mod quiz_view;
 mod search;
 mod sentence_links;
@@ -77,6 +78,7 @@ pub struct App {
     feature_day: Option<u64>,
     featured_words: Vec<dictionary::FeaturedWord>,
     feature: usize,
+    jlpt: Option<jlpt::Download>,
     pending_featured: Option<dictionary::PendingFeatured>,
     query: String,
     searched: String,
@@ -94,6 +96,7 @@ pub struct App {
     quiz: Option<Quiz>,
     quiz_pad: Option<Box<handwriting::Writing>>,
     skill: Skill,
+    list_page: usize,
     filter: String,
     trail: Vec<details::WordPage>,
     next_detail_id: u64,
@@ -128,6 +131,7 @@ impl App {
             feature_day: None,
             featured_words: Vec::new(),
             feature: 0,
+            jlpt: None,
             pending_featured: None,
             toasts: Vec::new(),
             query: String::new(),
@@ -146,6 +150,7 @@ impl App {
             quiz: None,
             quiz_pad: None,
             skill: Skill::default(),
+            list_page: 0,
             filter: String::new(),
             trail: vec![],
             next_detail_id: 0,
@@ -270,6 +275,7 @@ impl App {
         self.dashboard_summary = None;
         self.trail.clear();
         self.page = page;
+        self.list_page = 0;
         self.filter.clear();
     }
     fn open(&mut self, d: Dialog) {
@@ -392,6 +398,7 @@ impl App {
         }
     }
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.poll_jlpt();
         self.poll();
         self.lookup.poll();
         if let Some(pending) = &self.pronunciation {
@@ -633,12 +640,12 @@ impl App {
         panel(ui, r);
         let p = r.min + vec2(24., 0.);
         text(ui, p + vec2(0., 27.), "Reading display", bold(19.), INK);
-        let response = ui.place(
+        let response = check_box(
+            ui,
             rect(p + vec2(0., 48.), 124., 32.),
-            egui::Checkbox::new(
-                &mut self.library.show_romaji,
-                egui::RichText::new("Show romaji").font(font(17.)),
-            ),
+            &mut self.library.show_romaji,
+            "Show romaji",
+            17.,
         );
         if response.changed() {
             set_show_romaji(ui.ctx(), self.library.show_romaji);
@@ -666,15 +673,13 @@ impl App {
         panel(ui, r);
         let p = r.min + vec2(24., 0.);
         text(ui, p + vec2(0., 27.), "Motion", bold(19.), INK);
-        if ui
-            .place(
-                rect(p + vec2(0., 45.), 190., 32.),
-                egui::Checkbox::new(
-                    &mut self.library.animations,
-                    egui::RichText::new("Enable animations").font(font(17.)),
-                ),
-            )
-            .changed()
+        if check_box(
+            ui,
+            rect(p + vec2(0., 45.), 190., 32.),
+            &mut self.library.animations,
+            "Enable animations",
+            17.,
+        ).changed()
         {
             set_animations(ui.ctx(), self.library.animations);
             self.save();
@@ -744,15 +749,13 @@ impl App {
         let p = r.min + vec2(24., 0.);
         text(ui, p + vec2(0., 25.), "Handwriting", bold(19.), INK);
         let mut enabled = !self.library.handwriting.disabled;
-        if ui
-            .place(
-                rect(p + vec2(0., 40.), 330., 32.),
-                egui::Checkbox::new(
-                    &mut enabled,
-                    egui::RichText::new("Personalize handwriting matches").font(font(17.)),
-                ),
-            )
-            .changed()
+        if check_box(
+            ui,
+            rect(p + vec2(0., 40.), 330., 32.),
+            &mut enabled,
+            "Personalize handwriting matches",
+            17.,
+        ).changed()
         {
             self.library.handwriting.disabled = !enabled;
             self.save();
@@ -864,7 +867,7 @@ impl App {
             edit_rect,
             TextEdit::singleline(&mut self.query)
                 .id(id)
-                .char_limit(100)
+                .char_limit(input::QUERY_LIMIT)
                 .frame(Frame::NONE)
                 .font(font(17.))
                 .align(egui::Align2::LEFT_CENTER)

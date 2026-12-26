@@ -438,6 +438,9 @@ impl App {
             FuriganaLayout::Headword,
         );
         let mut x = term_bounds.right() + 18.;
+        let frequency = crate::dictionary::frequency_rank(&word.term)
+            .map(|rank| format!("Freq #{rank}"))
+            .unwrap_or_default();
         for (label, bg, fg) in [
             (
                 if d.entry.common || word.common {
@@ -449,6 +452,7 @@ impl App {
                 GREEN,
             ),
             (word.jlpt.as_str(), rgb(229, 237, 249), rgb(53, 87, 137)),
+            (frequency.as_str(), rgb(250, 239, 213), rgb(128, 86, 20)),
         ] {
             if label.is_empty() {
                 continue;
@@ -465,6 +469,10 @@ impl App {
             let badge = rect(pos2(x, p.y + 33.), w, 29.);
             ui.painter().rect_filled(badge, 7, bg);
             center(ui, badge.center(), label, bold(14.), fg);
+            if label == frequency {
+                ui.interact(badge, ui.scope_id().with("frequency"), egui::Sense::hover())
+                    .on_hover_text("Japanese subtitles · OpenSubtitles 2016 via FrequencyWords\nLower ranks mean more frequent spellings. Readings are grouped.");
+            }
             x += w + 8.;
         }
         ui.add_space(22.);

@@ -91,3 +91,7 @@ The application loads the finished index from `reference.bin` beside the executa
 - [English contributor metadata](https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences_detailed.tsv.bz2) as `eng.tsv.bz2`
 
 Run `py -3 tools/build_reference.py` from the project root. The generated file can be used immediately on the next application launch. The dictionary source is the 2026-12-15 [jmdict-simplified release](https://github.com/scriptin/jmdict-simplified/releases/tag/3.6.2%2B20261215195728). The Tatoeba exports change regularly, so sentence coverage and attributions may vary between builds.
+## Vocabulary frequency
+
+ja_50k.txt comes from [FrequencyWords by Hermit Dave](https://github.com/hermitdave/FrequencyWords/blob/master/content/2016/ja/ja_50k.txt), Japanese OpenSubtitles 2016, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+

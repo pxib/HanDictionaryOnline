@@ -29,7 +29,8 @@ fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
     {
         Some(word.reading.clone())
     } else {
-        crate::reference::conjugated_reading(surface, word)
+        crate::reference::counter_reading(surface, word)
+            .or_else(|| crate::reference::conjugated_reading(surface, word))
     };
 
     let mut offset = 0;
@@ -67,14 +68,11 @@ fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
 }
 
 fn lookup(sentence: &str) -> Words {
+    let chars: Vec<_> = sentence.chars().collect();
     crate::reference::sentence_words(sentence)
         .into_iter()
         .map(|(range, word)| {
-            let surface: String = sentence
-                .chars()
-                .skip(range.start)
-                .take(range.len())
-                .collect();
+            let surface: String = chars[range.clone()].iter().collect();
             let ruby = sentence_ruby(&surface, &word);
             let reading = surface_reading(&surface, &ruby);
             let roman = sentence_word_romaji(&surface, &word, &reading);
@@ -108,6 +106,25 @@ fn surface_reading(surface: &str, ruby: &[(Range<usize>, String)]) -> String {
 
 fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
     use wana_kana::ConvertJapanese;
+    if word.inflection.is_some()
+        && word.pos.iter().any(|tag| tag == "adj-na")
+        && let Some(ending @ ("な" | "だ")) = surface.strip_prefix(&word.term)
+        && let Some(base) = reading.strip_suffix(ending)
+    {
+        return format!(
+            "{} {}",
+            crate::reference::segmented_romaji(&word.term, base),
+            ending.to_romaji()
+        );
+    }
+    // Kana spellings of に就いて, に因って etc. use the same lexical split.
+    if surface == reading
+        && surface.starts_with('に')
+        && word.term.starts_with('に')
+        && word.pos.iter().any(|tag| tag == "exp")
+    {
+        return crate::reference::segmented_romaji(&word.term, reading);
+    }
     if word.pos.iter().any(|pos| pos == "prt") {
         match surface {
             "は" => return "wa".into(),
@@ -117,7 +134,9 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
         }
     }
     if word.inflection.is_some()
-        && let Some(stem) = surface.strip_suffix("ください").or_else(|| surface.strip_suffix("下さい"))
+        && let Some(stem) = surface
+            .strip_suffix("ください")
+            .or_else(|| surface.strip_suffix("下さい"))
         && stem.ends_with(['て', 'で'])
         && let Some(base) = reading.strip_suffix("ください")
     {
@@ -179,8 +198,9 @@ fn integer_romaji(digits: &str) -> String {
     for (group, chunk) in digits.as_bytes().rchunks(4).enumerate() {
         let mut value = String::new();
         for (place, &digit) in chunk.iter().rev().enumerate().rev() {
-            let number = ["", "ichi", "ni", "san", "yon", "go", "roku", "nana", "hachi", "kyuu"]
-                [(digit - b'0') as usize];
+            let number = [
+                "", "ichi", "ni", "san", "yon", "go", "roku", "nana", "hachi", "kyuu",
+            ][(digit - b'0') as usize];
             if digit != b'0' && !value.is_empty() {
                 value.push(' ');
             }
@@ -246,32 +266,56 @@ fn gap_romaji(gap: &str) -> String {
 }
 
 fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<usize>)> {
+    use wana_kana::IsJapaneseChar;
 
     let chars: Vec<_> = sentence.chars().collect();
+    // Punctuation and an unlinked name can share a gap. Keep their ranges
+    // separate so they get the same spacing as a linked word.
+    let gap_parts = |range: Range<usize>, parts: &mut Vec<(String, Range<usize>)>| {
+        let mut start = range.start;
+        for i in range.clone() {
+            if chars[i] == '・'
+                && i > 0
+                && chars[i - 1].is_katakana()
+                && chars.get(i + 1).is_some_and(|c| c.is_katakana())
+            {
+                if start < i {
+                    parts.push((
+                        gap_romaji(&chars[start..i].iter().collect::<String>()),
+                        start..i,
+                    ));
+                }
+                start = i + 1;
+            } else if matches!(chars[i], '、' | '。' | '！' | '？') {
+                parts.push((
+                    gap_romaji(&chars[start..=i].iter().collect::<String>()),
+                    start..i + 1,
+                ));
+                start = i + 1;
+            }
+        }
+        if start < range.end {
+            let gap: String = chars[start..range.end].iter().collect();
+            parts.push((gap_romaji(&gap), start..range.end));
+        }
+    };
     let mut cursor = 0;
     let mut parts = Vec::with_capacity(words.len().saturating_mul(2) + 1);
     for word in words {
-        if cursor < word.range.start {
-            let gap: String = chars[cursor..word.range.start].iter().collect();
-            parts.push((gap_romaji(&gap), cursor..word.range.start));
-        }
+        gap_parts(cursor..word.range.start, &mut parts);
         parts.push((word.roman.clone(), word.range.clone()));
         cursor = word.range.end;
     }
-    if cursor < chars.len() {
-        let gap: String = chars[cursor..].iter().collect();
-        parts.push((gap_romaji(&gap), cursor..chars.len()));
-    }
+    gap_parts(cursor..chars.len(), &mut parts);
     parts
 }
 
 fn romaji_needs_space(previous: &str, value: &str) -> bool {
     previous.ends_with(|c: char| {
         !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（' | '‘' | '“')
+    }) && value.starts_with(|c: char| {
+        c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（' | '‘' | '“')
     })
-        && value.starts_with(|c: char| {
-            c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（' | '‘' | '“')
-        })
 }
 
 fn sentence_romaji(sentence: &str, words: &[SentenceWord]) -> String {
@@ -368,6 +412,361 @@ mod tests {
     use super::*;
 
     #[test]
+    fn narrative_passages() {
+        let expected = [
+            concat!(
+                "kyou, konnichi no nihon o sasaeru gijutsu ni tsuite mananda. ",
+                "koujou de wa kikai o ugokasu tame ni abura o sosogi, kyuukei chuu ni wa cha o tsuida. ",
+                "kare wa aita seki ni suwari, suita hara o mitashita ato, sora o miageta."
+            ),
+            concat!(
+                "shigatsu tsuitachi, shichiji yonpun ni okita kare wa, ichinichijuu hataraita. ",
+                "yokujitsu no futsuka ni wa futari de nihon no sake o kai, ",
+                "happon no hashi to roppiki no sakana o youi shita. ",
+                "hatachi no otouto wa hatsuka made taizai suru yotei da."
+            ),
+            concat!(
+                "kizu ga naotta ato, kare wa kuni o osameru houhou o mananda. ",
+                "umarete hajimete nama no sakana o tabe, ikita sakana o kansatsu shita. ",
+                "hitoke no nai jinja de kannushi ni ai, kamigami ni sonaeru kumotsu o sonaeta."
+            ),
+        ];
+        for (sentence, expected) in crate::app::tests::PASSAGES.into_iter().zip(expected) {
+            let words = lookup(sentence);
+            assert_eq!(sentence_romaji(sentence, &words), expected);
+            assert_eq!(romaji_job(sentence, &words, &[], 600., 14.).text, expected);
+        }
+    }
+
+    #[test]
+    fn previews_follow_the_selected_reading() {
+        let words = lookup("今日の世界を休憩中に学んだ。");
+        let preview = |term: &str| &words.iter().find(|w| w.word.term == term).unwrap().word;
+        assert!(preview("今日").meanings[0].contains("nowadays"));
+        assert!(preview("中").meanings[0].contains("during"));
+    }
+
+    #[test]
+    fn counter_readings_and_links() {
+        for (surface, expected) in [
+            ("一匹", "いっぴき"),
+            ("二匹", "にひき"),
+            ("三匹", "さんびき"),
+            ("四匹", "よんひき"),
+            ("六匹", "ろっぴき"),
+            ("八匹", "はっぴき"),
+            ("十匹", "じゅっぴき"),
+            ("6匹", "ろっぴき"),
+            ("８本", "はっぽん"),
+            ("三杯", "さんばい"),
+            ("十六匹", "じゅうろっぴき"),
+            ("２０本", "にじゅっぽん"),
+        ] {
+            let words = lookup(surface);
+            assert_eq!(words.len(), 1, "{surface}");
+            assert_eq!(words[0].reading, expected, "{surface}");
+            assert_eq!(
+                words[0].ruby,
+                vec![(0..surface.chars().count(), expected.to_owned())],
+                "{surface}"
+            );
+        }
+        let words = lookup("六匹");
+        assert_eq!(words[0].word.term, "匹");
+        assert_eq!(words[0].word.reading, "ひき");
+        assert!(words[0].word.pos.iter().any(|pos| pos == "ctr"));
+    }
+
+    #[test]
+    fn clock_minutes_and_context_controls() {
+        let clock = "七時一分、七時二分、七時三分、七時四分、七時五分、七時六分、七時七分、七時八分、七時九分、七時十分。";
+        assert_eq!(
+            sentence_romaji(clock, &lookup(clock)),
+            concat!(
+                "shichiji ippun, shichiji nifun, shichiji sanpun, shichiji yonpun, shichiji gofun, ",
+                "shichiji roppun, shichiji nanafun, shichiji happun, shichiji kyuufun, shichiji juppun."
+            )
+        );
+        let sentence = "授業中には話さない。箱の中には本がある。今日の授業は休みだ。世界の平和に力を注いだ。お茶を注ぐ。";
+        assert_eq!(
+            sentence_romaji(sentence, &lookup(sentence)),
+            concat!(
+                "jugyouchuu ni wa hanasanai. hako no naka ni wa hon ga aru. kyou no jugyou wa yasumi da. ",
+                "sekai no heiwa ni chikara o sosoida. ocha o tsugu."
+            )
+        );
+    }
+
+    #[test]
+    fn repeated_homographs() {
+        let sentence = "明日、市場の調査を行うため、人気のない市場へ行った。そこで生物学者は生物を研究していたが、隣の店では生物を扱っていた。店主は「一昨日から人気が出て、今日だけで一日分の売上を超えた」と話した。その後、舞台の上手から現れた役者は、演技が上手な弟子を下手へ誘導した。弟子は下手な演技を恥じながら、古文書に記された三日三晩の儀式について尋ねた。";
+        let words = lookup(sentence);
+        let expected = concat!(
+            "ashita, shijou no chousa o okonau tame, hitoke no nai ichiba e itta. ",
+            "sokode seibutsu gakusha wa seibutsu o kenkyuu shite ita ga, ",
+            "tonari no mise de wa namamono o atsukatte ita. ",
+            "tenshu wa ‘ototoi kara ninki ga dete, kyou dake de ichinichi bun no uriage o koeta’ ",
+            "to hanashita. sonogo, butai no kamite kara arawareta yakusha wa, ",
+            "engi ga jouzu na deshi o shimote e yuudou shita. ",
+            "deshi wa heta na engi o haji nagara, komonjo ni shirusareta mikka miban no gishiki ni tsuite tazuneta."
+        );
+        assert_eq!(sentence_romaji(sentence, &words), expected);
+        assert_eq!(romaji_job(sentence, &words, &[], 600., 14.).text, expected);
+        for (term, expected) in [
+            ("市場", ["しじょう", "いちば"]),
+            ("人気", ["ひとけ", "にんき"]),
+            ("生物", ["せいぶつ", "なまもの"]),
+            ("上手", ["かみて", "じょうず"]),
+            ("下手", ["しもて", "へた"]),
+        ] {
+            let tokens: Vec<_> = words.iter().filter(|w| w.word.term == term).collect();
+            assert_eq!(tokens.len(), 2, "{term}");
+            for (token, reading) in tokens.iter().zip(expected) {
+                assert_eq!(token.word.reading, reading, "{term}");
+                assert_eq!(token.ruby[0].1, reading, "{term}");
+            }
+        }
+        assert!(
+            words
+                .iter()
+                .any(|w| w.word.term == "分" && w.reading == "ぶん")
+        );
+    }
+
+    #[test]
+    fn context_changes_the_dictionary_reading() {
+        let mut failures = Vec::new();
+        for (term, sentence, expected) in [
+            (
+                "今日",
+                "今日の日本語の授業。今日の社会。",
+                ["きょう", "こんにち"],
+            ),
+            ("注ぐ", "酒を注いだ。力を注いだ。", ["つぐ", "そそぐ"]),
+            (
+                "市場",
+                "市場の動向を調べた。市場で魚を買った。",
+                ["しじょう", "いちば"],
+            ),
+            (
+                "生物",
+                "生物を冷蔵庫に入れた。生物を観察する。",
+                ["なまもの", "せいぶつ"],
+            ),
+            (
+                "分別",
+                "ごみを分別する。分別のある大人だ。",
+                ["ぶんべつ", "ふんべつ"],
+            ),
+            ("空", "空の箱と青い空。", ["から", "そら"]),
+            ("空く", "穴が空いた。お腹が空いた。", ["あく", "すく"]),
+            (
+                "辛い",
+                "別れは辛かった。カレーは辛かった。",
+                ["つらい", "からい"],
+            ),
+            (
+                "最中",
+                "食事の最中に最中を食べた。",
+                ["さいちゅう", "もなか"],
+            ),
+            (
+                "一行",
+                "一行は駅に着いた。一行ずつ読む。",
+                ["いっこう", "いちぎょう"],
+            ),
+            (
+                "大分",
+                "大分に行く。大分よくなった。",
+                ["おおいた", "だいぶ"],
+            ),
+            ("寒気", "寒気がする。寒気が流れ込む。", ["さむけ", "かんき"]),
+            (
+                "十分",
+                "あと十分で着く。十分な時間がある。",
+                ["じゅっぷん", "じゅうぶん"],
+            ),
+            (
+                "人前",
+                "人前で話す。弁当を五人前注文する。",
+                ["ひとまえ", "にんまえ"],
+            ),
+        ] {
+            let words = lookup(sentence);
+            let actual: Vec<_> = words
+                .iter()
+                .filter(|w| w.word.term == term)
+                .map(|w| w.word.reading.as_str())
+                .collect();
+            if actual != expected {
+                failures.push(format!("{sentence} {actual:?} != {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn kana_aliases_and_counter_boundaries() {
+        let mut failures = Vec::new();
+        for (sentence, expected) in [
+            ("リンゴとブドウ。", "ringo to budou."),
+            ("今日、ケン・アキラ。", "kyou, ken akira."),
+            (
+                "学生のケンは学校へ行った。",
+                "gakusei no ken wa gakkou e itta.",
+            ),
+            ("一週間分の食料。", "isshuukan bun no shokuryou."),
+            ("三分の一を食べた。", "sanbun no ichi o tabeta."),
+            ("３分の１を食べた。", "san bun no ichi o tabeta."),
+            ("駅まで何分ですか。", "eki made nanpun desu ka."),
+            ("何時から何時まで？", "nanji kara nanji made?"),
+            ("何時頃に着く？", "nanji goro ni tsuku?"),
+            ("あと五分待つ。", "ato gofun matsu."),
+            ("一分間だけ待つ。", "ippun kan dake matsu."),
+        ] {
+            let actual = sentence_romaji(sentence, &lookup(sentence));
+            if actual != expected {
+                failures.push(format!("{sentence} {actual} != {expected}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn readings_in_dictionary_examples() {
+        // Check only the reviewed token in each example. Surrounding names
+        // and alternative pronunciations are not part of the assertion.
+        let examples = crate::reference::example_pairs();
+        for (cue, term, reading) in [
+            ("人前で", "人前", "ひとまえ"),
+            ("リンゴ", "林檎", "りんご"),
+            ("が空を飛", "空", "そら"),
+            ("穴が空い", "空く", "あく"),
+            ("時差ボケで辛い", "辛い", "つらい"),
+            ("市場は全面安", "市場", "しじょう"),
+            ("一行は", "一行", "いっこう"),
+            ("何時から", "何時", "なんじ"),
+            ("分別のある", "分別", "ふんべつ"),
+        ] {
+            let mut found = false;
+            for [sentence, _, _] in examples.iter().filter(|[s, _, _]| s.contains(cue)) {
+                found = true;
+                let words = crate::reference::sentence_words(sentence);
+                assert!(
+                    words
+                        .iter()
+                        .any(|(_, w)| w.term == term && w.reading == reading),
+                    "{sentence} missing {term} ({reading})"
+                );
+            }
+            assert!(found, "No examples for {cue}");
+        }
+    }
+
+    #[test]
+    fn marketplace_passage() {
+        let sentence = "生物学者が生物の研究を行っている間、弟子は人気のない市場の跡地へ赴き、地下に埋まっていた古文書を取り出した。そこには「明日、上手の者が下手より現れ、三日三晩、火を絶やさずに神に仕えよ」と書かれていたが、彼はその意味を理解できず、首を傾げながら研究所へ戻っていった。";
+        let words = lookup(sentence);
+        let expected = concat!(
+            "seibutsu gakusha ga seibutsu no kenkyuu o okonatte iru aida, ",
+            "deshi wa hitoke no nai ichiba no atochi e omomuki, ",
+            "chika ni umatte ita komonjo o toridashita. ",
+            "soko ni wa ‘ashita, kamite no mono ga shimote yori araware, ",
+            "mikka miban, hi o tayasazu ni kami ni tsukaeyo’ to kakarete ita ga, ",
+            "kare wa sono imi o rikai dekizu, kubi o kashige nagara kenkyuujo e modotte itta."
+        );
+        assert_eq!(sentence_romaji(sentence, &words), expected);
+        assert_eq!(romaji_job(sentence, &words, &[], 600., 14.).text, expected);
+        for (surface, term, reading) in [
+            ("行って", "行う", "おこなって"),
+            ("人気", "人気", "ひとけ"),
+            ("赴き", "赴く", "おもむき"),
+            ("上手", "上手", "かみて"),
+            ("下手", "下手", "しもて"),
+            ("現れ", "現れる", "あらわれ"),
+            ("絶やさず", "絶やす", "たやさず"),
+            ("神", "神", "かみ"),
+            ("仕えよ", "仕える", "つかえよ"),
+            ("傾げ", "傾げる", "かしげ"),
+            ("いった", "行く", "いった"),
+        ] {
+            let start = sentence.split_once(surface).unwrap().0.chars().count();
+            let range = start..start + surface.chars().count();
+            let token = words.iter().find(|w| w.range == range).expect(surface);
+            assert_eq!(token.word.term, term, "{surface}");
+            assert_eq!(token.reading, reading, "{surface}");
+        }
+    }
+
+    #[test]
+    fn directional_and_figurative_readings() {
+        for (sentence, expected) in [
+            ("上手から登場した。", "かみて"),
+            ("下手から現れた。", "しもて"),
+            ("上手な人。", "じょうず"),
+            ("下手な人。", "へた"),
+            ("下手に出る。", "したてにでる"),
+        ] {
+            let words = lookup(sentence);
+            assert_eq!(words[0].word.reading, expected, "{sentence}");
+        }
+        let words = lookup("努力の現れだ。");
+        assert!(
+            words
+                .iter()
+                .any(|w| w.word.term == "現れ" && w.reading == "あらわれ")
+        );
+    }
+
+    #[test]
+    fn long_sentence_breakdown() {
+        let sentence = "一昨日、人気のない山道を歩いていた生物学者は、木の根元に生えていた珍しい植物を見つけたが、生のまま食べられるかどうか分からなかったため、研究所に持ち帰って実験を行うことにした。";
+        let words = lookup(sentence);
+        let expected = concat!(
+            "ototoi, hitoke no nai yamamichi o aruite ita seibutsu gakusha wa, ",
+            "ki no nemoto ni haete ita mezurashii shokubutsu o mitsuketa ga, ",
+            "nama no mama taberareru ka dou ka wakaranakatta tame, ",
+            "kenkyuujo ni mochikaette jikken o okonau koto ni shita."
+        );
+        assert_eq!(sentence_romaji(sentence, &words), expected);
+        assert_eq!(romaji_job(sentence, &words, &[], 600., 14.).text, expected);
+        let start = sentence.split_once("生のまま").unwrap().0.chars().count();
+        let token = |range| words.iter().find(|w| w.range == range).unwrap();
+        let particle = token(start + 1..start + 2);
+        assert_eq!(particle.word.term, "の");
+        assert!(particle.word.pos.iter().any(|p| p == "prt"));
+        assert_eq!(token(start + 2..start + 4).word.term, "儘");
+        let eat = token(start + 4..start + 9);
+        assert_eq!(eat.word.term, "食べる");
+        assert!(eat.word.inflection.is_some());
+        assert_eq!(eat.reading, "たべられる");
+        assert_eq!(eat.ruby, vec![(start + 4..start + 5, "た".into())]);
+    }
+
+    #[test]
+    fn competing_kana_boundaries_and_readings() {
+        for (sentence, expected) in [
+            ("昔のままです。", "mukashi no mama desu."),
+            ("窓を開けたまま寝た。", "mado o aketa mama neta."),
+            ("箱のりんごを食べた。", "hako no ringo o tabeta."),
+            ("川のみずを飲む。", "kawa no mizu o nomu."),
+            ("人々は時々笑う。", "hitobito wa tokidoki warau."),
+            (
+                "人気のない公園。人気のない映画。",
+                "hitoke no nai kouen. ninki no nai eiga.",
+            ),
+            (
+                "木の根元と問題の根源。",
+                "ki no nemoto to mondai no kongen.",
+            ),
+        ] {
+            let words = lookup(sentence);
+            assert_eq!(sentence_romaji(sentence, &words), expected, "{sentence}");
+            assert!(words.iter().all(|w| w.word.term != "々"));
+        }
+    }
+
+    #[test]
     fn standalone_numbers() {
         if !crate::reference::available() {
             return;
@@ -384,7 +783,11 @@ mod tests {
             ("A42", "A42"),
             ("3.14", "3.14"),
         ] {
-            assert_eq!(sentence_romaji(sentence, &lookup(sentence)), expected, "{sentence}");
+            assert_eq!(
+                sentence_romaji(sentence, &lookup(sentence)),
+                expected,
+                "{sentence}"
+            );
         }
     }
 
