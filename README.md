@@ -6,6 +6,10 @@ The local dictionary is optional. For offline dictionary searches and supplement
 
 ![Kotoba dictionary screen](assets/preview.png)
 
+## Usage of AI
+
+This project was developed primarily using Codex, with human-directed design, testing, evaluation, and maintenance. It is released freely for everyone to use, study, modify, and improve under the MIT License.
+
 ## First session
 
 1. Search for a word such as 桜, さくら or sakura. Press **Ctrl+K** on the Dictionary page to focus the search box. Select a result to see its other meanings.
