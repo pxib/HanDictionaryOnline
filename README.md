@@ -9,6 +9,7 @@ The local dictionary is optional. For offline dictionary searches and supplement
 ## First session
 
 1. Search for a word such as 桜, さくら or sakura. Press **Ctrl+K** on the Dictionary page to focus the search box. Select a result to see its other meanings.
+   Use **Ctrl+1**, **Ctrl+2**, or **Ctrl+3** for Words, Kanji, or Sentences. Press **F1** for handwriting, **F2** for the kana chart, or **F3** for radicals.
 2. Select **Add to list** or **Saved** to add the word to an existing list or create a new one. The same word can belong to several lists.
 3. In **My lists**, open a list and use **Add word** for your own entries. The pencil edits a saved word and its main English meaning. The trash icon removes it from this list after confirmation.
 4. Open **Quiz**, choose a skill and click a list, or choose **Learn 10 new** on **Dashboard**. For multiple choice, press **1–4** or click an answer. Once graded, press **Space** or **Enter** to continue or see results. Word quizzes use the first meaning, which you can customize with the pencil.
@@ -55,6 +56,23 @@ Open **Kana chart** or **Radicals** below the Dictionary search box. Both work o
 - Browse the 214 classical radicals by stroke count, or filter by form, English meaning or number. For example, enter 氵, water or 85 to find 水. Select a radical to see kanji ordered by total stroke count. Hover over a kanji for meanings and readings, then select it to add it to your draft. Each kanji is indexed under its single KANJIDIC2 classical radical.
 
 Switch tabs to mix kanji and kana. Choose **Use text** to return the draft to the search box, **Search** to submit it, or **Esc** to discard your edits.
+
+## Read printed Japanese from an image
+
+On Windows, press **Ctrl+Shift+O** while Kotoba is running, even when minimized. Drag over text to open the OCR result or press **Esc** to cancel.
+
+Press **Ctrl+O** from any Kotoba page while no dialog is open, or select **OCR** on the Dictionary page. You can also paste a screenshot directly with **Ctrl+V**. Ordinary text pastes still work.
+
+1. Choose **Paste image** to read a copied image. On Windows, **Select area** hides Kotoba and freezes the desktop while you drag a rectangle around the text. Release to read it, or press **Esc** to cancel the selection. This leaves the clipboard unchanged.
+2. Check the preview. **Auto** checks the gaps between lines as well as the shape of the crop. If the reading order is wrong, choose **Horizontal** for rows read left to right or **Vertical** for upright characters in columns read from right to left. Changing the direction reads the image again and replaces any edits in the preview.
+3. Choose how to handle **Line breaks**. **Smart** is the default. It joins wrapped lines without spaces, so 突 at the end of one line and 然 at the start of the next become 突然. It uses spacing, indentation, line length and punctuation to keep likely paragraph breaks. **Preserve** keeps every detected line or column break, useful for lyrics and lists. **Remove** joins everything without spaces.
+4. Review the result. Switching line-break modes keeps character corrections and reapplies the detected layout, so make any manual line-break edits last. **Use text** replaces the search box without submitting it. **Search** looks up the text in the current mode. Close the dialog to keep your original query.
+
+Recognition runs locally on the CPU without Python, a GPU, or `reference.bin`. Kotoba keeps the capture in memory and does not save or upload the image. Submitting a **Words** search sends the edited query to Jisho as usual.
+
+In horizontal text, Kotoba keeps raised references such as `[14]` and `[注釈2]` in the preview. It measures the surrounding kana separately. Remove any references you don't want in the query before choosing **Search**.
+
+For best results, crop closely around one block of high-contrast print on a plain background. Include a little margin and exclude surrounding controls, furigana and decorations. The model reads Japanese kanji, kana, digits, basic Latin letters and selected punctuation. Check small kana, numbers and mixed Japanese and Latin text carefully. If thin strokes or adjacent digits run together, zoom in before capturing the text. Rotated punctuation, mixed layouts and busy backgrounds can also cause mistakes. Images are limited to 16,777,216 pixels and queries to 500 characters.
 
 ## Handwriting
 

@@ -20,6 +20,7 @@ rand = "0.9"
 fsrs = "7.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 directories = "6"
 tempfile = "3"
 flate2 = "1"
@@ -28,6 +29,7 @@ msedge-tts = { version = "0.4.1", default-features = false, features = ["tokio-r
 sha1 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 memmap2 = "0.9"
 
 [build-dependencies]

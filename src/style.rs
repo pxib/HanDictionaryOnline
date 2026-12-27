@@ -147,6 +147,8 @@ pub fn dropdown(
         ctx.data_mut(|data| data.insert_temp(popup_id, snapshot));
     } else if progress > 0. && motion {
         if let Some(list) = ctx.data(|data| data.get_temp::<layers::PaintList>(popup_id)) {
+            // The modal also uses Foreground. Keep the dismissed popup above it during replay.
+            ctx.move_to_top(layer);
             let painter = ctx.layer_painter(layer);
             for entry in list.all_entries() {
                 painter

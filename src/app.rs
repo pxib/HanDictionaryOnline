@@ -6,6 +6,20 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+fn search_label(ui: &Ui, query: &str, font: egui::FontId, width: f32) -> String {
+    let label = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), font, INK);
+    job.wrap.max_width = width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let layout = ui.painter().layout_job(job);
+    if layout.elided {
+        layout.rows[0].glyphs.iter().map(|glyph| glyph.chr).collect()
+    } else {
+        label
+    }
+}
+
 mod charts;
 mod dashboard;
 mod details;
@@ -14,6 +28,7 @@ mod handwriting;
 mod input;
 mod jlpt;
 mod quiz_view;
+mod scan;
 mod search;
 mod sentence_links;
 mod sentence_quiz;
@@ -40,6 +55,7 @@ enum Page {
     Settings,
 }
 enum Dialog {
+    Scan(Box<scan::Scan>),
     Charts(charts::Charts),
     Handwriting(Box<handwriting::Pad>),
     ResetHandwriting,
@@ -66,6 +82,7 @@ enum Dialog {
 static FEATURES: std::sync::LazyLock<Vec<data::Feature>> = std::sync::LazyLock::new(data::featured);
 
 pub struct App {
+    pub(crate) capture_key: bool,
     library: Library,
     path: PathBuf,
     read_error: bool,
@@ -142,6 +159,7 @@ impl App {
             results: Vec::new(),
             other_results_open: false,
             source: String::new(),
+            capture_key: false,
             dialog: None,
             dialog_opened_at: None,
             dialog_layer: None,
@@ -398,6 +416,14 @@ impl App {
         }
     }
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.paste_scan(ui.ctx());
+        if self.dialog.is_none()
+            && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, Key::O)
+            })
+        {
+            self.open(Dialog::Scan(Box::default()));
+        }
         self.poll_jlpt();
         self.poll();
         self.lookup.poll();
@@ -893,7 +919,7 @@ impl App {
                 )
             })
             .inner
-            .on_hover_text("Shift+Enter for a line break");
+            .on_hover_text("Ctrl+K to focus · Shift+Enter for a line break");
         if self.dialog.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
             edit.request_focus();
         }
@@ -901,7 +927,7 @@ impl App {
             self.clear();
             edit.request_focus();
         }
-        let write = hit(ui, pen).on_hover_text("Handwriting · Draw kanji or kana");
+        let write = hit(ui, pen).on_hover_text("Handwriting (F1) · Draw kanji or kana");
         let color = hover_color(&write, MUTED, RED);
         ui.painter()
             .rect_filled(pen, 8, hover_color(&write, BG, PALE));
@@ -921,7 +947,10 @@ impl App {
                 color,
             );
         }
-        if write.clicked() {
+        let shortcut = |ui: &mut Ui, key| {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
+        };
+        if write.clicked() || (self.dialog.is_none() && shortcut(ui, Key::F1)) {
             let pad = handwriting::Pad::new(ui.ctx(), self.query.clone());
             self.open(Dialog::Handwriting(Box::new(pad)));
         }
@@ -930,11 +959,27 @@ impl App {
         }
         let y = left.y + if compact { 73. } else { 166. };
         self.search_tabs(ui, pos2(left.x, y));
+        let tools_left = left.x + (w - 308.).max(278.);
+        let ocr = rect(pos2(tools_left + 248., y), 60., 32.);
+        if ui.rect_contains_pointer(ocr) {
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                ui.layer_id(),
+                ui.scope_id().with("ocr_hint"),
+                ocr,
+            )
+            .show(|ui| {
+                ui.label("OCR (Ctrl+O)");
+            });
+        }
+        if button(ui, ocr, "OCR", None, Outline) {
+            self.open(Dialog::Scan(Box::default()));
+        }
         for (offset, width, glyph, label, tab) in [
             (0., 124., "あ", "Kana chart", charts::Tab::Kana),
             (132., 108., "部", "Radicals", charts::Tab::Radicals),
         ] {
-            let r = rect(pos2(left.x + (w - 240.).max(278.) + offset, y), width, 32.);
+            let r = rect(pos2(tools_left + offset, y), width, 32.);
             let response = hit(ui, r);
             ui.painter().rect(
                 r,
@@ -945,7 +990,13 @@ impl App {
             );
             center(ui, r.left_center() + vec2(19., 0.), glyph, jp(18.), RED);
             text(ui, r.left_center() + vec2(35., 0.), label, bold(14.), INK);
-            if response.clicked() {
+            let key = match tab {
+                charts::Tab::Kana => Key::F2,
+                charts::Tab::Radicals => Key::F3,
+            };
+            if response.on_hover_text(format!("{label} ({key:?})")).clicked()
+                || (self.dialog.is_none() && shortcut(ui, key))
+            {
                 self.open(Dialog::Charts(charts::Charts::new(
                     ui.ctx(),
                     tab,
@@ -1300,16 +1351,17 @@ impl App {
             text(ui, head.left_center(), "Recent searches", bold(17.), INK);
             let mut x = head.left() + 150.;
             for (q, _) in self.library.recent.iter().take(6) {
+                let label = search_label(ui, q, bold(14.5), 240.);
                 let w = ui
                     .painter()
-                    .layout_no_wrap(q.clone(), font(15.), INK)
+                    .layout_no_wrap(label.clone(), bold(14.5), INK)
                     .size()
                     .x
                     + 30.;
                 if x + w > head.right() {
                     break;
                 }
-                if button(ui, rect(pos2(x, head.top()), w, 32.), q, None, Outline) {
+                if button(ui, rect(pos2(x, head.top()), w, 32.), &label, None, Outline) {
                     self.query = q.clone();
                     self.lookup.mode = search::Mode::Words;
                     self.search(ui.ctx());

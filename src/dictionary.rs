@@ -177,7 +177,7 @@ fn parse(response: Response, query: &str) -> Vec<Word> {
                         && normalize(&reading).ends_with("する")
                     {
                         "vs-i".to_owned()
-                    } else {
+                     } else {
                         pos_tag(label)
                     }
                 })

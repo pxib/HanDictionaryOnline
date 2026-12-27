@@ -206,10 +206,10 @@ impl App {
         let strip = rect(p, 262., 32.);
         ui.painter()
             .rect(strip, 8, WHITE, Stroke::new(1., LINE), StrokeKind::Inside);
-        for (mode, label, offset, width) in [
-            (Mode::Words, "Words", 2., 77.),
-            (Mode::Kanji, "Kanji", 79., 72.),
-            (Mode::Sentences, "Sentences", 151., 109.),
+        for (mode, label, offset, width, key, hint) in [
+            (Mode::Words, "Words", 2., 77., egui::Key::Num1, "Ctrl+1"),
+            (Mode::Kanji, "Kanji", 79., 72., egui::Key::Num2, "Ctrl+2"),
+            (Mode::Sentences, "Sentences", 151., 109., egui::Key::Num3, "Ctrl+3"),
         ] {
             let tab = rect(p + vec2(offset, 2.), width, 28.);
             let response = hit(ui, tab);
@@ -223,14 +223,17 @@ impl App {
                     hover_color(&response, WHITE, PALE)
                 },
             );
+            // Account for the extra space above the glyphs in the bold font.
             center(
                 ui,
-                tab.center(),
+                tab.center() - vec2(0., 2.),
                 label,
                 bold(14.),
                 if selected { WHITE } else { INK },
             );
-            if response.clicked() && !selected {
+            let shortcut = self.dialog.is_none()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+            if (response.on_hover_text(hint).clicked() || shortcut) && !selected {
                 self.lookup.mode = mode;
                 if !self.searched.is_empty() && self.query.trim() == self.searched {
                     self.search(ui.ctx());

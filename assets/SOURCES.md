@@ -8,6 +8,20 @@ The optional reference indexes Japanese spellings and readings, associates Engli
 
 The embedded `study-kanji.json.gz` contains the KANJIDIC2 English meanings, Japanese on and kun readings, radical numbers and stroke counts from `reference.bin`, with the attribution and CC BY-SA 4.0 licence above. Run `py -3 tools/build_study_kanji.py` after rebuilding the index to refresh the exercise data, then rebuild Kotoba. The application can use these fields without the optional external index.
 
+## Printed Japanese OCR
+
+`ocr-model.bin` contains the weights of a separate 24 × 24 classifier trained from scratch with `tools/train_ocr.py`. The 6,591 labels cover the 6,355 kanji in JIS X 0208, kana, decimal digits, basic Latin letters and selected symbols. The reader uses glyph size and position to identify small kana. A capped bonus based on kanji occurrences in the existing `ja_50k.txt` helps distinguish similar shapes. The handwriting model and personal profiles remain separate.
+
+Training renders isolated glyphs in eight 48 px configurations with Pillow using Noto Sans JP (400 and 750), Noto Serif JP (500), BIZ UD Gothic, BIZ UD Mincho, Meiryo, Yu Mincho and MS Gothic. The training script calls `tools/render_ocr.ps1` through Windows PowerShell to render eight additional configurations with WPF using regular and bold Meiryo at 12, 14, 16 and 19 px. Augmentations vary scale, position, contrast, downsampling, stroke thickness and shadow. No font files are bundled. Training requires these local fonts, Windows PowerShell with WPF, Python, Pillow, NumPy and PyTorch. The included weights were trained for 22 epochs on CPU with Python 3.14, Pillow 12.3 and PyTorch 2.14.
+
+```powershell
+python tools/train_ocr.py
+python tools/train_ocr.py --fixtures
+cargo test --release --locked ocr::tests::benchmark -- --ignored --nocapture
+```
+
+The first command replaces the model. The second regenerates seven test-only PNGs and writes 96 development samples to `target/ocr-validation`. The `ocr-mixed.png` fixture uses 16 px Yu Gothic Medium to test a tall paragraph with small kana, quotes, Latin letters and decimal numbers. The `ocr-references.png` fixture uses 20 px Meiryo with lighter 16 px superscripts to test bracketed references, full-size Japanese brackets and Latin units. The 96 development samples use Yu Gothic Medium and MS Mincho at four sizes. The benchmark compares whole images including line order and reports mean CPU time for recognition after image decoding. These samples were used to tune layout analysis. They do not measure accuracy on arbitrary screenshots.
+
 ## Handwriting and stroke order
 
 The stroke templates in `handwriting.json.gz` are adapted from [KanjiVG](https://kanjivg.tagaini.net/), copyright © 2009–2013 Ulrich Apel, and distributed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). The conversion selects 6,608 Japanese characters and symbols, approximates the Bézier curves with polylines, rounds their coordinates and retains stroke order. It omits the component metadata.

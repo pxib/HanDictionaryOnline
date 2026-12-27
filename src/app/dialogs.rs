@@ -22,6 +22,8 @@ fn centered_scale(center: Pos2, scale: f32) -> TSTransform {
 }
 
 pub(super) struct DialogFade {
+    // Keep the preview texture alive while the outgoing shapes reference it.
+    _preview: Option<TextureHandle>,
     layer: LayerId,
     shapes: PaintList,
     start: f64,
@@ -124,6 +126,10 @@ impl App {
             } else {
                 1.
             };
+            let preview = match &d {
+                Dialog::Scan(scan) => scan.preview.clone(),
+                _ => None,
+            };
             let layer = self.modal(ctx, d, progress);
             if let Some(previous) = self
                 .dialog_layer
@@ -148,6 +154,7 @@ impl App {
                         let mut shapes = shapes.clone();
                         shapes.transform(centered_scale(center, scale));
                         DialogFade {
+                            _preview: preview,
                             layer,
                             shapes,
                             start: now,
@@ -205,6 +212,9 @@ impl App {
     }
 
     fn modal(&mut self, ctx: &Context, d: Dialog, progress: f32) -> Option<LayerId> {
+        if let Dialog::Scan(scan) = d {
+            return Some(self.scan_dialog(ctx, scan, progress));
+        }
         if let Dialog::Charts(charts) = d {
             return Some(self.charts_dialog(ctx, charts, progress, None));
         }
@@ -245,6 +255,7 @@ impl App {
             | Dialog::Strokes(_)
             | Dialog::Sentences
             | Dialog::Handwriting(_)
+            | Dialog::Scan(_)
             | Dialog::Charts(_) => unreachable!(),
         };
         let frame = Frame::new().fill(WHITE).inner_margin(26).corner_radius(16);
@@ -284,6 +295,7 @@ impl App {
             | Dialog::Strokes(_)
             | Dialog::Sentences
             | Dialog::Handwriting(_)
+            | Dialog::Scan(_)
             | Dialog::Charts(_) => unreachable!(),
             Dialog::CopyText {
                 is_word,
@@ -402,7 +414,10 @@ impl App {
                                 6,
                                 hover_color(&response, Color32::TRANSPARENT, BG),
                             );
-                            fit(ui, r.shrink2(vec2(13., 2.)), query, font(17.), INK);
+                            let mut bounds = r.shrink2(vec2(13., 2.));
+                            bounds.max.x = r.right() - 28.;
+                            let label = super::search_label(ui, query, font(17.), bounds.width());
+                            text(ui, bounds.left_center(), &label, font(17.), INK);
                             icon(ui, Icon::Next, r.right_center() - vec2(12., 0.), 16., MUTED);
                             if response.clicked() {
                                 self.trail.clear();

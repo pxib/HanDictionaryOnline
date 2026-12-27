@@ -411,6 +411,55 @@ fn radical_browser_filters_and_inserts_without_a_search() {
 }
 
 #[test]
+fn ocr_paste_preview_and_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("test.json"));
+    app.library.animations = false;
+    app.query = "元".into();
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "OCR");
+    assert!(matches!(app.dialog, Some(Dialog::Scan(_))));
+    #[cfg(windows)]
+    {
+        click_text(&ctx, &mut app, "Select area");
+        assert!(app.take_capture_request());
+        assert!(!app.take_capture_request());
+    }
+    quiz_key(&ctx, &mut app, Key::Escape);
+    assert!(app.dialog.is_none());
+    assert_eq!(app.query, "元");
+
+    let gray = image::load_from_memory(include_bytes!("../../assets/ocr-vertical.png"))
+        .unwrap().to_luma8();
+    let image = egui::ColorImage::from_gray(
+        [gray.width() as usize, gray.height() as usize], gray.as_raw());
+    frame(&ctx, &mut app, 760, 540, vec![Event::PasteImage(image.into())]);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut out = render_frame(&ctx, &mut app, 760, 540, vec![]);
+        out.textures_delta.clear();
+        if visible_text(&out, "東京駅新幹線").is_some() {
+            assert!(visible_text(&out, "Use text").unwrap().bottom() < 540.);
+            assert!(visible_text(&out, "Smart").is_some());
+            break;
+        }
+        assert!(Instant::now() < until, "OCR did not produce the expected draft");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.query, "元");
+    frame(&ctx, &mut app, 1180, 780, vec![]);
+    click_text(&ctx, &mut app, "Preserve");
+    label_position(&ctx, &mut app, "東京駅\n新幹線");
+    click_text(&ctx, &mut app, "Remove");
+    label_position(&ctx, &mut app, "東京駅新幹線");
+    click_text(&ctx, &mut app, "Preserve");
+    click_text(&ctx, &mut app, "Use text");
+    assert_eq!(app.query, "東京駅\n新幹線");
+    assert!(app.dialog.is_none() && app.searched.is_empty() && app.pending.is_none());
+}
+
+#[test]
 fn handwriting_composes_query_without_submitting() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -896,6 +945,7 @@ fn render() {
     for (name, width, height) in [
         ("home", 1180, 780),
         ("small", 760, 600),
+        ("ocr", 760, 540),
         ("kana", 1180, 780),
         ("kana_small", 760, 540),
         ("radicals", 1180, 780),
@@ -941,6 +991,7 @@ fn render() {
         ("settings_small", 760, 540),
     ] {
         match name {
+            "ocr" => app.open(Dialog::Scan(Box::default())),
             "kana" | "kana_small" | "radicals" | "radicals_small" => {
                 let tab = if name.starts_with("kana") {
                     charts::Tab::Kana
@@ -1490,8 +1541,9 @@ fn navigate_and_restore() {
     frame(&ctx, &mut app, 1180, 780, vec![]);
     click(&ctx, &mut app, 137., 420.);
     assert_eq!(app.trail.len(), 1);
-    click(&ctx, &mut app, 844., 387.);
-    click(&ctx, &mut app, 920., 708.);
+    click_text(&ctx, &mut app, "漏");
+    let heading = label_position(&ctx, &mut app, "Words with 漏");
+    click(&ctx, &mut app, heading.x, heading.y + 55.);
     assert_eq!(app.trail.len(), 2);
     click(&ctx, &mut app, 98., 113.);
     assert_eq!(app.trail.len(), 1);

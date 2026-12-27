@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
 mod audio;
+#[cfg(windows)]
+mod capture;
+mod classifier;
 mod conjugation;
 mod data;
 mod dictionary;
@@ -8,6 +11,7 @@ mod handwriting;
 mod kanji;
 mod learning;
 mod mora;
+mod ocr;
 mod paint;
 mod pitch;
 mod quiz;
@@ -37,6 +41,31 @@ struct Desktop {
     frame_ready: Instant,
     interval: Duration,
     view: Option<View>,
+    #[cfg(windows)]
+    capture: Option<capture::Overlay>,
+    #[cfg(windows)]
+    capture_was_minimized: bool,
+    #[cfg(windows)]
+    hotkey: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(windows)]
+impl Desktop {
+    fn start_capture(&mut self, events: &ActiveEventLoop) {
+        let Some(view) = &mut self.view else { return };
+        self.capture_was_minimized = view.window.is_minimized().unwrap_or(false);
+        view.window.set_visible(false);
+        match capture::Overlay::start(events) {
+            Ok(overlay) => self.capture = Some(overlay),
+            Err(e) => {
+                view.window.set_visible(true);
+                view.window.set_minimized(false);
+                view.window.focus_window();
+                view.app.capture_result(view.input.egui_ctx(), Err(e));
+                view.window.request_redraw();
+            }
+        }
+    }
 }
 
 fn frame_interval(millihertz: Option<u32>) -> Duration {
@@ -164,7 +193,19 @@ impl ApplicationHandler<Instant> for Desktop {
             None,
             None,
         );
-        let app = app::App::new(&ctx, data::storage_path());
+        let mut app = app::App::new(&ctx, data::storage_path());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+            app.capture_key = unsafe {
+                RegisterHotKey(
+                    std::ptr::null_mut(),
+                    1,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    VK_O as u32,
+                ) != 0
+            };
+        }
         self.interval = refresh_interval(&window);
         window.request_redraw();
         self.view = Some(View {
@@ -175,10 +216,35 @@ impl ApplicationHandler<Instant> for Desktop {
             app,
         });
     }
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(view) = &mut self.view else {
             return;
         };
+        #[cfg(windows)]
+        if let Some(overlay) = &mut self.capture
+            && (id == overlay.window.id() || !overlay.closing())
+        {
+            if id == overlay.window.id()
+                && let Some(result) = overlay.event(event)
+            {
+                if let Some(result) = result {
+                    view.window.set_visible(true);
+                    view.window.set_minimized(false);
+                    view.window.focus_window();
+                    view.app.capture_result(view.input.egui_ctx(), result);
+                } else {
+                    capture::restore_without_focus(&view.window, self.capture_was_minimized);
+                }
+                view.window.request_redraw();
+            }
+            if overlay.finished() {
+                self.capture = None;
+            }
+            return;
+        }
+        if id != view.window.id() {
+            return;
+        }
         let response = view.input.on_window_event(&view.window, &event);
         if matches!(
             event,
@@ -217,6 +283,10 @@ impl ApplicationHandler<Instant> for Desktop {
             WindowEvent::RedrawRequested => {
                 self.frame_ready = next_frame(self.frame_ready, Instant::now(), self.interval);
                 view.draw(self.interval);
+                #[cfg(windows)]
+                if view.app.take_capture_request() {
+                    self.start_capture(events);
+                }
             }
             _ if response.repaint => self.next = Some(Instant::now()),
             _ => {}
@@ -226,6 +296,10 @@ impl ApplicationHandler<Instant> for Desktop {
         self.next = Some(self.next.map_or(time, |next| next.min(time)));
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if self.hotkey.replace(false) && self.capture.is_none() {
+            self.start_capture(events);
+        }
         if let Some(next) = self.next {
             // Coalesce egui animations and bursts of input without polling at idle.
             let next = next.max(self.frame_ready);
@@ -242,7 +316,25 @@ impl ApplicationHandler<Instant> for Desktop {
     }
 }
 fn main() -> Result<(), winit::error::EventLoopError> {
-    let events = EventLoop::<Instant>::with_user_event().build()?;
+    let mut builder = EventLoop::<Instant>::with_user_event();
+    #[cfg(windows)]
+    let hotkey = {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_HOTKEY};
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+        let signal = pending.clone();
+        builder.with_msg_hook(move |raw| {
+            // Winit supplies a pointer to the current Windows MSG.
+            let msg = unsafe { &*raw.cast::<MSG>() };
+            if msg.message == WM_HOTKEY && msg.hwnd.is_null() && msg.wParam == 1 {
+                signal.set(true);
+                return true;
+            }
+            false
+        });
+        pending
+    };
+    let events = builder.build()?;
     let proxy = events.create_proxy();
     events.run_app(&mut Desktop {
         proxy,
@@ -250,5 +342,11 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         frame_ready: Instant::now(),
         interval: frame_interval(None),
         view: None,
+        #[cfg(windows)]
+        capture: None,
+        #[cfg(windows)]
+        capture_was_minimized: false,
+        #[cfg(windows)]
+        hotkey,
     })
 }

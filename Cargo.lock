@@ -1629,6 +1629,7 @@ dependencies = [
 name = "kotoba"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "bytemuck",
  "chrono",
  "directories",
@@ -1651,6 +1652,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "wana_kana",
+ "windows-sys 0.61.2",
  "winit",
 ]
 
