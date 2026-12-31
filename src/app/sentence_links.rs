@@ -8,6 +8,25 @@ struct SentenceWord {
     reading: String,
     ruby: Vec<(Range<usize>, String)>,
     roman: String,
+    options: Option<ReadingOptions>,
+}
+
+pub(super) struct ReadingOptions {
+    pub alternatives: Vec<(String, Word)>,
+    pub support: Option<u8>,
+    pub manual: bool,
+}
+
+impl ReadingOptions {
+    pub fn label(&self) -> String {
+        if self.manual {
+            "Your reading".into()
+        } else if let Some(score) = self.support {
+            format!("Model support {score}%")
+        } else {
+            "Context or dictionary choice".into()
+        }
+    }
 }
 
 type Words = Vec<SentenceWord>;
@@ -67,28 +86,78 @@ fn sentence_ruby(surface: &str, word: &Word) -> Vec<(Range<usize>, String)> {
         .collect()
 }
 
+struct Analysis {
+    words: Words,
+    tokens: Vec<crate::morphology::Token>,
+}
+
+fn analyze(sentence: &str) -> Analysis {
+    let tokens = crate::morphology::analyze(sentence);
+    let words = dictionary_links(sentence, &tokens);
+    Analysis { words, tokens }
+}
+
+#[cfg(test)]
 fn lookup(sentence: &str) -> Words {
-    let chars: Vec<_> = sentence.chars().collect();
-    crate::reference::sentence_words(sentence)
+    analyze(sentence).words
+}
+
+fn dictionary_links(sentence: &str, tokens: &[crate::morphology::Token]) -> Words {
+    let offsets: Vec<_> = sentence
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([sentence.len()])
+        .collect();
+    crate::reference::sentence_words(sentence, tokens)
         .into_iter()
-        .map(|(range, word)| {
-            let surface: String = chars[range.clone()].iter().collect();
-            let ruby = sentence_ruby(&surface, &word);
-            let reading = surface_reading(&surface, &ruby);
-            let roman = sentence_word_romaji(&surface, &word, &reading);
-            let ruby = ruby
-                .into_iter()
-                .map(|(part, reading)| (range.start + part.start..range.start + part.end, reading))
-                .collect();
-            SentenceWord {
-                range,
-                word,
-                reading,
-                ruby,
-                roman,
+        .map(|(range, mut word)| {
+            let start = offsets[range.start];
+            let end = offsets[range.end];
+            let surface = &sentence[start..end];
+            let advice = crate::reference::readings::rank(
+                &mut word,
+                surface,
+                &sentence[..start],
+                &sentence[end..],
+            );
+            let mut link = make_link(range, surface, word);
+            if let Some(advice) = advice {
+                let mut alternatives = vec![];
+                for alt in advice.alternatives {
+                    let reading = surface_reading(surface, &sentence_ruby(surface, &alt));
+                    if reading != link.reading && !alternatives.iter().any(|(r, _)| r == &reading) {
+                        alternatives.push((reading, alt));
+                    }
+                }
+                if !alternatives.is_empty() {
+                    link.options = Some(ReadingOptions {
+                        alternatives,
+                        support: advice.support,
+                        manual: false,
+                    });
+                }
             }
+            link
         })
         .collect()
+}
+
+fn make_link(range: Range<usize>, surface: &str, word: Word) -> SentenceWord {
+    let ruby = sentence_ruby(surface, &word);
+    let reading = surface_reading(surface, &ruby);
+    let roman = sentence_word_romaji(surface, &word, &reading);
+    let ruby = ruby
+        .into_iter()
+        .map(|(part, kana)| (range.start + part.start..range.start + part.end, kana))
+        .collect();
+    SentenceWord {
+        range,
+        word,
+        reading,
+        ruby,
+        roman,
+        options: None,
+    }
 }
 
 fn surface_reading(surface: &str, ruby: &[(Range<usize>, String)]) -> String {
@@ -412,6 +481,196 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "report paired surface-kana accuracy with reference.bin"]
+    fn benchmark_surface_readings() {
+        assert!(crate::reference::available());
+        let (mut n, mut old, mut new, mut linked) = (0, 0, 0, 0);
+        for line in include_str!("../../tools/reading-challenge.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+        {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [surface, expected, sentence] = fields[..] else {
+                panic!("{line}")
+            };
+            let (before, after) = sentence.split_once(surface).unwrap();
+            let start = before.chars().count();
+            let range = start..start + surface.chars().count();
+            n += 1;
+            let tokens = crate::morphology::analyze(sentence);
+            let words = crate::reference::sentence_words(sentence, &tokens);
+            let Some((_, mut word)) = words.into_iter().find(|(span, _)| *span == range) else {
+                println!("unlinked {sentence}");
+                continue;
+            };
+            linked += 1;
+            let read = |w: &Word| surface_reading(surface, &sentence_ruby(surface, w));
+            let previous = read(&word);
+            let advice = crate::reference::readings::rank(&mut word, surface, before, after);
+            let actual = read(&word);
+            old += usize::from(previous == expected);
+            new += usize::from(actual == expected);
+            println!(
+                "{sentence} {expected} {previous} -> {actual} {:?}",
+                advice.and_then(|a| a.support)
+            );
+        }
+        println!("surface kana {linked}/{n} linked, {old} -> {new}");
+    }
+
+    #[test]
+    fn changing_a_reading_updates_the_link_and_lemma_for_this_occurrence() {
+        if !crate::reference::available() {
+            return;
+        }
+        let s = "研究も行った。学校に行った。";
+        let mut links = SentenceLinks::default();
+        links.cache.insert(s.into(), analyze(s));
+        let i = links
+            .words(s)
+            .unwrap()
+            .iter()
+            .position(|w| w.word.term == "行う")
+            .unwrap();
+        let original = links.romaji(s);
+        assert!(original.contains("okonatta"));
+        links.choose_reading(s, i, 0);
+        let entry = &links.words(s).unwrap()[i];
+        assert_eq!(entry.reading, "いった");
+        assert_eq!(entry.word.term, "行く");
+        assert_eq!(entry.ruby[0].1, "い");
+        assert_eq!(
+            links
+                .tokens(s)
+                .iter()
+                .find(|t| t.range.start == entry.range.start)
+                .unwrap()
+                .lemma,
+            "行く"
+        );
+        assert_eq!(links.romaji(s).matches("itta").count(), 2);
+        links.choose_reading(s, i, 0);
+        assert_eq!(links.romaji(s), original);
+    }
+
+    #[test]
+    fn calendar_dates_and_durations() {
+        if !crate::reference::available() {
+            return;
+        }
+        let sentence = "明日は一日休みだが、来月の一日は仕事がある。";
+        let words = lookup(sentence);
+        let mut failures = vec![];
+        let roman = sentence_romaji(sentence, &words);
+        if roman != "ashita wa ichinichi yasumi daga, raigetsu no tsuitachi wa shigoto ga aru." {
+            failures.push(roman);
+        }
+        for (s, expected) in [
+            (sentence, vec!["いちにち", "ついたち"]),
+            ("今月の一日に会おう。", vec!["ついたち"]),
+            ("五月の一日は祝日だ。", vec!["ついたち"]),
+            ("来月の1日は仕事だ。", vec!["ついたち"]),
+            ("４月１日に始まる。", vec!["ついたち"]),
+            ("一日休んだ。", vec!["いちにち"]),
+            ("来月一日だけ休む。", vec!["いちにち"]),
+            ("来月の一日だけ休む。", vec!["ついたち"]),
+            ("今月の一日分の給料。", vec!["いちにち"]),
+            ("来月の十一日は休みだ。", vec![]),
+        ] {
+            let words = lookup(s);
+            let chars: Vec<_> = s.chars().collect();
+            let actual: Vec<_> = words
+                .iter()
+                .filter_map(|w| {
+                    let surface: String = chars[w.range.clone()].iter().collect();
+                    matches!(surface.as_str(), "一日" | "1日" | "１日")
+                        .then_some(w.reading.as_str())
+                })
+                .collect();
+            if actual != expected {
+                failures.push(format!(
+                    "{s} {actual:?} != {expected:?} ({})",
+                    sentence_romaji(s, &words)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn action_and_motion_agree_across_views() {
+        let mut failures = vec![];
+        for (s, lemma, reading) in [
+            ("研究も行った。", "行う", "おこなった"),
+            ("実験も行った。", "行う", "おこなった"),
+            ("調査は行った。", "行う", "おこなった"),
+            ("検査も行っている。", "行う", "おこなって"),
+            ("調査を実際に行った。", "行う", "おこなった"),
+            ("調査を現地で行った。", "行う", "おこなった"),
+            ("学校へ電車で行った。", "行く", "いった"),
+            ("試験を定期的に行った。", "行う", "おこなった"),
+            ("研究も毎年行った。", "行う", "おこなった"),
+            ("研究所にも行った。", "行く", "いった"),
+            ("研究に行った。", "行く", "いった"),
+            ("彼も行った。", "行く", "いった"),
+            ("昨日も行った。", "行く", "いった"),
+            ("初めて行った。", "行く", "いった"),
+            ("旅行も行った。", "行く", "いった"),
+            ("この道を行った。", "行く", "いった"),
+            ("学校へも行った。", "行く", "いった"),
+            ("研究を終えて、学校に行った。", "行く", "いった"),
+        ] {
+            let result = analyze(s);
+            let start = s.split_once("行っ").unwrap().0.chars().count();
+            let token = result.tokens.iter().find(|t| t.range.start == start);
+            let word = result.words.iter().find(|w| w.range.start == start);
+            if !token.is_some_and(|t| t.lemma == lemma)
+                || (crate::reference::available()
+                    && !word.is_some_and(|w| w.word.term == lemma && w.reading == reading))
+            {
+                failures.push(format!(
+                    "{s} {token:?} {:?} expected {lemma} {reading}",
+                    word.map(|w| (&w.word.term, &w.reading))
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn movement_and_a_dictionary_activity_in_one_sentence() {
+        if !crate::reference::available() {
+            return;
+        }
+        let result = analyze("学校へ行って、点検も行った。");
+        let readings: Vec<_> = result
+            .words
+            .iter()
+            .filter(|w| matches!(w.word.term.as_str(), "行う" | "行く"))
+            .map(|w| w.reading.as_str())
+            .collect();
+        assert_eq!(readings, ["いって", "おこなった"]);
+    }
+
+    #[test]
+    fn trained_reading_can_override_the_dictionary_default() {
+        if !crate::reference::available() {
+            return;
+        }
+        let words = lookup("国内の市場が急速に拡大した。");
+        let market = words.iter().find(|w| w.word.term == "市場").unwrap();
+        assert_eq!(market.reading, "しじょう");
+        let options = market.options.as_ref().unwrap();
+        assert!(options.support.is_some_and(|support| support >= 75));
+        assert!(
+            options
+                .alternatives
+                .iter()
+                .any(|(sound, _)| sound == "いちば")
+        );
+    }
+
+    #[test]
     fn movement_toward_the_speaker() {
         let sentence = "窓を開けると涼しい風が入ってきたので、読みかけの本を手に取った。";
         let words = lookup(sentence);
@@ -723,7 +982,10 @@ mod tests {
             let mut found = false;
             for [sentence, _, _] in examples.iter().filter(|[s, _, _]| s.contains(cue)) {
                 found = true;
-                let words = crate::reference::sentence_words(sentence);
+                let words = crate::reference::sentence_words(
+                    sentence,
+                    &crate::morphology::analyze(sentence),
+                );
                 assert!(
                     words
                         .iter()
@@ -1058,9 +1320,16 @@ mod tests {
             reading: "たべました".into(),
             ruby: vec![(2..3, "た".into())],
             roman: "tabemashita".into(),
+            options: None,
         }];
         let mut links = SentenceLinks::default();
-        links.cache.insert(sentence.into(), words);
+        links.cache.insert(
+            sentence.into(),
+            Analysis {
+                words,
+                tokens: vec![],
+            },
+        );
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let layout = links.layout(ui, sentence, font(18.), 600., Some(&eat));
@@ -1095,7 +1364,13 @@ mod tests {
         let sentence = "毎晩十分な睡眠をとれば、あなたはずっと気分がよくなるだろう。";
         let words = lookup(sentence);
         let mut links = SentenceLinks::default();
-        links.cache.insert(sentence.into(), words);
+        links.cache.insert(
+            sentence.into(),
+            Analysis {
+                words,
+                tokens: vec![],
+            },
+        );
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let layout = links.layout(ui, sentence, font(18.), 600., Some(&focus));
@@ -1133,7 +1408,7 @@ mod tests {
     fn dictation_accepts_mixed_ruby_and_original_text() {
         let text = "猫が魚を食べました。";
         let mut links = SentenceLinks::default();
-        links.cache.insert(text.into(), lookup(text));
+        links.cache.insert(text.into(), analyze(text));
         assert!(links.matches_transcript(text, "ねこが魚をたべました"));
         assert!(links.matches_transcript(text, "ネコ が さかなをたべました。"));
         assert!(!links.matches_transcript(text, "ねこがにくをたべました"));
@@ -1285,7 +1560,7 @@ mod tests {
         let sentence = "猫が魚を食べました。";
         let eat = Word::new("食べる", "たべる", "eat", "Verb");
         let mut links = SentenceLinks::default();
-        links.cache.insert(sentence.into(), lookup(sentence));
+        links.cache.insert(sentence.into(), analyze(sentence));
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let layout = links.layout(ui, sentence, font(18.), 600., Some(&eat));
@@ -1354,7 +1629,7 @@ mod tests {
         if !crate::reference::available() {
             return;
         }
-        links.cache.insert(sentence.into(), lookup(sentence));
+        links.cache.insert(sentence.into(), analyze(sentence));
         ctx.run_ui(egui::RawInput::default(), |ui| {
             setup(ui.ctx());
         })
@@ -1371,6 +1646,7 @@ mod tests {
             }
             let glyphs = &row.galley.rows[0].glyphs;
             for ((range, _), (x, ruby)) in links.cache[sentence]
+                .words
                 .iter()
                 .flat_map(|word| &word.ruby)
                 .zip(&row.ruby)
@@ -1417,8 +1693,8 @@ mod tests {
 
 #[derive(Default)]
 pub(super) struct SentenceLinks {
-    cache: HashMap<String, Words>,
-    pending: Option<(String, mpsc::Receiver<Words>)>,
+    cache: HashMap<String, Analysis>,
+    pending: Option<(String, mpsc::Receiver<Analysis>)>,
 }
 
 pub(super) struct SentenceLayout {
@@ -1494,8 +1770,9 @@ fn layout_row(
     )
 }
 
-fn word_preview(response: &egui::Response, sentence: Rect, word: &Word) {
+fn word_preview(response: &egui::Response, sentence: Rect, entry: &SentenceWord) {
     use egui::{RichText, Tooltip, emath::RectAlign};
+    let word = &entry.word;
 
     let mut tooltip = Tooltip::for_enabled(response);
     if !tooltip.popup.is_open() {
@@ -1533,6 +1810,19 @@ fn word_preview(response: &egui::Response, sentence: Rect, word: &Word) {
         for meaning in word.meanings.iter().take(3) {
             ui.label(RichText::new(meaning).font(font(15.)).color(INK));
         }
+        if let Some(options) = &entry.options {
+            let other = options
+                .alternatives
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ui.label(
+                RichText::new(format!("{}  ·  Also {other}", options.label()))
+                    .font(font(14.))
+                    .color(MUTED),
+            );
+        }
         ui.label(
             RichText::new("Click to open word page")
                 .font(font(12.))
@@ -1542,12 +1832,56 @@ fn word_preview(response: &egui::Response, sentence: Rect, word: &Word) {
 }
 
 impl SentenceLinks {
+    pub(super) fn reading_options(&self, sentence: &str, index: usize) -> Option<&ReadingOptions> {
+        self.words(sentence)?.get(index)?.options.as_ref()
+    }
+
+    pub(super) fn choose_reading(&mut self, sentence: &str, index: usize, choice: usize) {
+        let Some(analysis) = self.cache.get_mut(sentence) else {
+            return;
+        };
+        let Some(link) = analysis.words.get_mut(index) else {
+            return;
+        };
+        let Some(options) = link.options.as_mut() else {
+            return;
+        };
+        let Some((_, alt)) = options.alternatives.get(choice) else {
+            return;
+        };
+        let surface: String = sentence
+            .chars()
+            .skip(link.range.start)
+            .take(link.range.len())
+            .collect();
+        let mut next = make_link(link.range.clone(), &surface, alt.clone());
+        if link.word.term != next.word.term
+            && let Some(head) = analysis
+                .tokens
+                .iter_mut()
+                .find(|t| t.range.start == link.range.start && t.pos == "VERB")
+        {
+            head.lemma.clone_from(&next.word.term);
+        }
+        options.manual = true;
+        options.alternatives[choice] = (link.reading.clone(), link.word.clone());
+        next.options = link.options.take();
+        *link = next;
+    }
+
+    pub(super) fn tokens(&self, sentence: &str) -> &[crate::morphology::Token] {
+        self.cache.get(sentence).map_or(&[], |entry| &entry.tokens)
+    }
+
+    fn words(&self, sentence: &str) -> Option<&Words> {
+        self.cache.get(sentence).map(|entry| &entry.words)
+    }
+
     pub(super) fn vocabulary(
         &self,
         sentence: &str,
     ) -> impl Iterator<Item = (Range<usize>, &Word, &str)> {
-        self.cache
-            .get(sentence)
+        self.words(sentence)
             .into_iter()
             .flatten()
             .map(|entry| (entry.range.clone(), &entry.word, entry.reading.as_str()))
@@ -1561,7 +1895,7 @@ impl SentenceLinks {
         if normalize(sentence) == normalized {
             return true;
         }
-        let Some(words) = self.cache.get(sentence) else {
+        let Some(words) = self.words(sentence) else {
             return false;
         };
         let mut rest = normalized.as_str();
@@ -1605,16 +1939,16 @@ impl SentenceLinks {
     /// rendered romaji line.
     pub(super) fn romaji(&mut self, sentence: &str) -> String {
         self.poll();
-        if let Some(words) = self.cache.get(sentence) {
+        if let Some(words) = self.words(sentence) {
             return sentence_romaji(sentence, words);
         }
 
-        let words = lookup(sentence);
-        let romaji = sentence_romaji(sentence, &words);
+        let analysis = analyze(sentence);
+        let romaji = sentence_romaji(sentence, &analysis.words);
         if self.cache.len() >= 128 {
             self.cache.clear();
         }
-        self.cache.insert(sentence.to_owned(), words);
+        self.cache.insert(sentence.to_owned(), analysis);
         romaji
     }
 
@@ -1622,7 +1956,7 @@ impl SentenceLinks {
     /// Japanese transcript during a listening question.
     pub(super) fn prepare(&mut self, ctx: &Context, sentence: &str) -> bool {
         self.poll();
-        if !crate::reference::available() || self.cache.contains_key(sentence) {
+        if self.cache.contains_key(sentence) {
             return true;
         }
         if self.pending.is_none() {
@@ -1630,7 +1964,7 @@ impl SentenceLinks {
             let query = sentence.to_owned();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = send.send(lookup(&query));
+                let _ = send.send(analyze(&query));
                 ctx.request_repaint();
             });
             self.pending = Some((sentence.to_owned(), receive));
@@ -1660,11 +1994,11 @@ impl SentenceLinks {
     ) -> SentenceLayout {
         self.poll();
         use wana_kana::IsJapaneseChar;
-        let words = self.cache.get(sentence);
+        let words = self
+            .words(sentence)
+            .filter(|_| crate::reference::available());
         let highlights = focus.map_or_else(Vec::new, |word| focus_ranges(sentence, words, word));
-        let annotations = self
-            .cache
-            .get(sentence)
+        let annotations = words
             .into_iter()
             .flatten()
             .flat_map(|entry| &entry.ruby)
@@ -1846,7 +2180,7 @@ impl SentenceLinks {
         }
         let sentence = &layout.sentence;
         let sentence_bounds = Rect::from_min_size(origin, layout.size).intersect(clip);
-        let Some(words) = self.cache.get(sentence) else {
+        let Some(words) = self.words(sentence) else {
             let response = ui.interact(sentence_bounds, id, egui::Sense::hover());
             if ui.is_rect_visible(sentence_bounds) && crate::reference::available() {
                 if self.prepare(ui.ctx(), sentence) {
@@ -1903,7 +2237,7 @@ impl SentenceLinks {
                 if response.clicked() {
                     selected = Some(word.clone());
                 }
-                word_preview(&response, sentence_bounds, word);
+                word_preview(&response, sentence_bounds, entry);
             }
         }
         selected

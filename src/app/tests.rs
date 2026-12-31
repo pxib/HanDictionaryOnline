@@ -706,6 +706,56 @@ fn multiline_word_breakdown_without_punctuation() {
 }
 
 #[test]
+fn reading_picker_replaces_the_selected_occurrence() {
+    if !crate::reference::available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
+    app.lookup.mode = search::Mode::Sentences;
+    app.query = "研究も行った。".into();
+    app.search(&ctx);
+    wait_for_analysis(&ctx, &mut app);
+    click_text(&ctx, &mut app, "おこなった");
+    assert!(app.lookup.reading_menu.is_some());
+    click_text(&ctx, &mut app, "いった");
+    label_position(&ctx, &mut app, "行った → 行く");
+    assert!(app.lookup.reading_menu.is_none());
+}
+
+#[test]
+fn morphology_and_grouped_vocabulary_share_the_breakdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = test_app(&ctx, tmp.path().join("library.json"));
+    app.lookup.mode = search::Mode::Sentences;
+    app.query = "猫が魚を食べました。".into();
+    app.search(&ctx);
+    wait_for_analysis(&ctx, &mut app);
+    if crate::reference::available() {
+        click_text(&ctx, &mut app, "Morphology");
+    }
+    for label in [
+        "Surface",
+        "Lemma",
+        "Part of speech",
+        "食べ",
+        "食べる",
+        "Verb",
+        "まし",
+        "ます",
+        "Auxiliary",
+    ] {
+        label_position(&ctx, &mut app, label);
+    }
+    if crate::reference::available() {
+        click_text(&ctx, &mut app, "Vocabulary");
+        label_position(&ctx, &mut app, "食べました → 食べる");
+    }
+}
+
+#[test]
 fn paste_and_analyze_multiple_paragraphs() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -974,6 +1024,8 @@ fn render() {
         ("kanji_search", 760, 650),
         ("stroke_order", 760, 540),
         ("sentence_search", 1180, 780),
+        ("morphology", 760, 740),
+        ("reading_options", 760, 740),
         ("sentence_examples", 760, 650),
         ("results", 1180, 780),
         ("long_query", 1180, 780),
@@ -1132,6 +1184,16 @@ fn render() {
                 app.open(Dialog::Save(data::featured()[0].0.clone()));
             }
             "stroke_order" => app.open(Dialog::Strokes(strokes::Preview::sample())),
+            "morphology" => app.lookup.morphology = true,
+            "reading_options" => {
+                app.query = "来月の一日は仕事がある。 #sentences".into();
+                app.search(&ctx);
+                wait_for_analysis(&ctx, &mut app);
+                app.lookup.reading_menu = app
+                    .sentence_links
+                    .vocabulary(&app.searched)
+                    .position(|(_, _, reading)| reading == "ついたち");
+            }
             "kanji_search" | "sentence_search" | "sentence_examples" => {
                 app.dialog = None;
                 app.go(Page::Dictionary);
@@ -1185,6 +1247,7 @@ fn render() {
                     assert!(tabs.bottom() < back.top() && back.bottom() < breakdown.top());
                 }
                 let label = match name {
+                    "morphology" => Some("Auxiliary"),
                     "writing_large" => Some("5 / 5 strokes"),
                     "writing_answer" | "quiz_answer" => Some("Space or Enter"),
                     "quiz_lists_small" => Some("Handwriting"),

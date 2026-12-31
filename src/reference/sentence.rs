@@ -1,5 +1,6 @@
 mod context;
 mod counters;
+pub(crate) mod readings;
 pub(crate) use counters::counter_reading;
 
 use super::*;
@@ -156,7 +157,7 @@ fn compound_reading(text: &str, after: &str, entries: &[Entry]) -> Option<String
     None
 }
 
-fn sentence_inflected(text: &str, before: &str, after: &str) -> Option<Word> {
+fn sentence_inflected(text: &str, before: &str, after: &str, lemma: Option<&str>) -> Option<Word> {
     let candidates: Vec<_> = deinflected_matches(text)
         .into_iter()
         .filter(|w| w.common)
@@ -168,7 +169,16 @@ fn sentence_inflected(text: &str, before: &str, after: &str) -> Option<Word> {
     // for transitivity and break remaining ties by dictionary reading order.
     candidates.into_iter().min_by_key(|word| {
         let preferred = match word.term.as_str() {
-            "行く" | "行う" => Some((word.term == "行う") == before.ends_with('を')),
+            // Use the resolved short-unit lemma for the entire inflection.
+            // Both candidates must still pass dictionary deconjugation.
+            "行く" | "行う" => {
+                let action = match lemma {
+                    Some("行う") => true,
+                    Some("行く") => false,
+                    _ => before.ends_with('を'),
+                };
+                Some((word.term == "行う") == action)
+            }
             // 開けた can also be generated as a potential form of 開く.
             // Let the transitive verb 開ける take its own object first.
             "開く" if text.starts_with("開け") => None,
@@ -197,7 +207,13 @@ fn sentence_inflected(text: &str, before: &str, after: &str) -> Option<Word> {
     })
 }
 
-fn candidate(text: &str, sentence: &str, before: &str, after: &str) -> Option<Candidate> {
+fn candidate(
+    text: &str,
+    sentence: &str,
+    before: &str,
+    after: &str,
+    lemma: Option<&str>,
+) -> Option<Candidate> {
     // These dictionary expressions contain a separate particle in running text.
     if matches!(
         text,
@@ -250,7 +266,7 @@ fn candidate(text: &str, sentence: &str, before: &str, after: &str) -> Option<Ca
     if text.chars().nth(1).is_some()
         && text.ends_with(|ch: char| ch.is_hiragana())
         && (prefer_inflection || stem)
-        && let Some(word) = sentence_inflected(text, before, after)
+        && let Some(word) = sentence_inflected(text, before, after, lemma)
         && (prefer_inflection || is_continuative(&word))
     {
         // A secondary adjectival sense can make a noun plus the case
@@ -380,7 +396,10 @@ struct Step {
 /// Minimize total cost over the whole sentence. Each step points to the best
 /// suffix at its end, so no local match can commit the rest to a bad split.
 /// Dictionary access uses byte slices, while the UI expects character offsets.
-pub fn sentence_words(sentence: &str) -> Vec<(Range<usize>, Word)> {
+pub fn sentence_words(
+    sentence: &str,
+    tokens: &[crate::morphology::Token],
+) -> Vec<(Range<usize>, Word)> {
     if !available() {
         return Vec::new();
     }
@@ -392,6 +411,29 @@ pub fn sentence_words(sentence: &str) -> Vec<(Range<usize>, Word)> {
         .map(|(i, _)| i)
         .chain([sentence.len()])
         .collect();
+    let is_aux_zu = |t: &crate::morphology::Token| {
+        t.pos == "AUX" && &sentence[offsets[t.range.start]..offsets[t.range.end]] == "ず"
+    };
+    // A short unit can belong to a longer dictionary link (食べ + まし + た).
+    // Penalize cutting through a unit, but allow any number of whole units.
+    // Unknown runs, counters and verified construction boundaries still use
+    // the dictionary's normal rules. Empty predictions give the original path.
+    let mut cuts = vec![false; chars.len() + 1];
+    let mut heads = vec![None; chars.len()];
+    for (i, token) in tokens.iter().enumerate() {
+        // Short-unit corpora can group the suffix of a counter with what
+        // follows (一 + 分間). Keep the dictionary reading of 一分 intact.
+        // The negative auxiliary ず cannot follow a particle (e.g. mis-split のみ + ず).
+        if token.pos == "NUM"
+            || (token.range.start > 0 && context::numeral(chars[token.range.start - 1]))
+            || (token.pos == "ADP" && tokens.get(i + 1).is_some_and(is_aux_zu))
+            || (is_aux_zu(token) && i > 0 && tokens[i - 1].pos == "ADP")
+        {
+            continue;
+        }
+        heads[token.range.start] = Some(token);
+        cuts[token.range.start + 1..token.range.end].fill(true);
+    }
     let mut path: Vec<_> = (0..=chars.len()).map(|_| Step::default()).collect();
     let digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
     let japanese = |ch: char| (ch.is_kana() && ch != '・') || ch.is_kanji() || ch == '々';
@@ -470,14 +512,29 @@ pub fn sentence_words(sentence: &str) -> Vec<(Range<usize>, Word)> {
                 best.cost = path[best.end].cost + 16;
             }
         }
+        let lemma = heads[start]
+            .filter(|t| t.pos == "VERB")
+            .map(|t| t.lemma.as_str());
         for end in start + 1..=start + count {
             let text = &sentence[offsets[start]..offsets[end]];
             let after = &sentence[offsets[end]..];
-            let Some(candidate) = candidate(text, sentence, before, after) else {
+            let Some(candidate) = candidate(text, sentence, before, after, lemma) else {
                 continue;
             };
             let split = construction_boundary(text, after, &candidate.word);
-            let cost = token_cost(&candidate, text, before) + path[end].cost;
+            let mut cost = token_cost(&candidate, text, before);
+            if cuts[start] || cuts[end] {
+                cost += 6;
+            } else if let Some(head) = heads[start]
+                && (head.range.end == end
+                    || (matches!(head.pos, "VERB" | "ADJ") && candidate.word.inflection.is_some()))
+                && (head.lemma == candidate.word.term || head.lemma == candidate.word.reading)
+            {
+                // A matching lemma favours a complete word. Keep the minimum
+                // particle cost so splitting off も in いつも isn't free.
+                cost = cost.saturating_sub(3).max(3);
+            }
+            cost += path[end].cost;
             if cost <= best.cost {
                 best = Step {
                     cost,

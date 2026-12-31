@@ -73,7 +73,7 @@ pub(super) fn reading(text: &str, before: &str, after: &str) -> &'static str {
             "ちゅう"
         }
         "人気" if deserted_place(after) => "ひとけ",
-        "市場" if after.starts_with('へ') || starts(after, "に行 で買 で魚") => "いちば",
+        "市場" if after.starts_with('へ') || starts(after, "に行 で買 で魚 の跡地") => "いちば",
         "市場" if near("株式 為替 経済 投資 金融 全面安 下落 盛り返 参入 シェア 需要 取引") => {
             "しじょう"
         }
@@ -82,7 +82,7 @@ pub(super) fn reading(text: &str, before: &str, after: &str) -> &'static str {
         "下手" if spatial_side(before, after, "上手") => "しもて",
         "下手" if !starts(after, "に出 投げ 回し") => "へた",
         "根元" => "ねもと",
-        "一日" | "１日" if before.ends_with('月') => "ついたち",
+        "一日" | "１日" if first_of_month(before, after) => "ついたち",
         "一日" | "１日" => "いちにち",
         "一月" => "いちがつ",
         "時" if before.ends_with(numeral) => "じ",
@@ -116,6 +116,23 @@ pub(super) fn reading(text: &str, before: &str, after: &str) -> &'static str {
         }
         _ => predicate(text, before, after),
     }
+}
+
+// A calendar month can attach directly or through の. A duration such as
+// 一か月 isn't a calendar month, and 一日分 still measures a quantity.
+fn first_of_month(before: &str, after: &str) -> bool {
+    let month = before.strip_suffix('の').unwrap_or(before);
+    let Some(prefix) = month.strip_suffix('月') else {
+        return false;
+    };
+    if starts(after, "中 間 分 かけて ずつ あたり 当たり おき") {
+        return false;
+    }
+    if prefix.ends_with(numeral) {
+        return true;
+    }
+    ends(prefix, "今 来 先 毎 翌 同 前 当 次 正")
+        && (before.ends_with('の') || !starts(after, "だけ ほど ぐらい くらい"))
 }
 
 // Use the same cues for a dictionary form and its conjugations.

@@ -782,6 +782,7 @@ pub fn local_matches(q: &str) -> Vec<Word> {
 mod sentence;
 use sentence::sentence_exact;
 pub(crate) use sentence::counter_reading;
+pub(crate) use sentence::readings;
 pub use sentence::sentence_words;
 
 /// Resolve inflected queries against the attested dictionary classes.
@@ -1018,7 +1019,7 @@ mod tests {
             return;
         }
         let sentence = "猫が魚を食べました。";
-        let words = sentence_words(sentence);
+        let words = sentence_words(sentence, &crate::morphology::analyze(sentence));
         assert!(
             words
                 .iter()
@@ -1035,13 +1036,15 @@ mod tests {
                 .any(|(range, word)| *range == (4..9) && word.term == "食べる")
         );
         assert!(words.iter().all(|(range, _)| range.end <= 9));
-        let words = sentence_words("ありがとう。また、次の日にくるようにします。");
+        let sentence = "ありがとう。また、次の日にくるようにします。";
+        let words = sentence_words(sentence, &crate::morphology::analyze(sentence));
         assert!(
             words
                 .iter()
                 .any(|(_, word)| word.term == "日" && word.reading == "ひ")
         );
-        let words = sentence_words("人は学生です。");
+        let sentence = "人は学生です。";
+        let words = sentence_words(sentence, &crate::morphology::analyze(sentence));
         assert!(
             words
                 .iter()

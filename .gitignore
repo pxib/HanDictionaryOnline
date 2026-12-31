@@ -1,2 +1,4 @@
 /target
+/morphology-data/
+/morph-model.bin
 *.pdb

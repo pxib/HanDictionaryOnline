@@ -37,7 +37,17 @@ Kanji and sentence searches run locally. For more examples, **Search Tatoeba** s
 
 You can paste up to 500 characters into the search box. The offline parser compares possible word boundaries across the sentence. In **生のまま食べられる**, you can open **生**, **の**, **まま** and **食べられる** separately. The last one links to **食べる**.
 
+Choose **Sentences**, paste **猫が魚を食べました。** and select **Morphology** in the sentence breakdown. Each row shows the surface form, lemma (base form) and predicted part of speech. Hover for the abbreviated tag. For example, **食べました** becomes **食べ → 食べる** (verb), **まし → ます** (auxiliary) and **た** (auxiliary). Without the optional dictionary, this view opens automatically.
+
+With `reference.bin`, choose **Vocabulary** to return to clickable words. Kotoba uses the model's boundaries and lemmas to help rank dictionary matches while keeping inflections together. The model runs offline. Historical text, unfamiliar names and ambiguous kana can give incorrect results. See the [model comparison and dictionary tests](morphology-evaluation.md).
+
 Sentence breakdowns show the kana for the form you entered. For example, **学校へ行った** shows **いった** and links to **行く**, while **実験を行った** shows **おこなった** and links to **行う**. For counts like **六匹**, the furigana covers the whole count (**ろっぴき**) and the link opens the counter (**匹**). Ambiguous readings and names can still be incorrect.
+
+The same spelling can have different readings in one sentence. In **明日は一日休みだが、来月の一日は仕事がある。** the first 一日 means one day (**いちにち**) and the second means the first of next month (**ついたち**). Kotoba also checks the words before 行っ to distinguish **研究も行った** (**おこなった**, conducted research too) from **研究所にも行った** (**いった**, also went to the research institute).
+
+With `reference.bin`, click the **kana with a chevron** in the Vocabulary view to see alternative readings and their meanings. Select one to update the furigana, romaji and dictionary link for that occurrence. The choice lasts while the sentence stays in memory. It does not change saved cards or train the model.
+
+Red kana in the vocabulary list indicate weak model support (below 75%). Hover over a reading or open its menu to see the score when available. It measures the model's preference among learned alternatives. A high score can still be wrong. Some readings come directly from dictionary or grammar rules. See [reading accuracy and coverage](morphology-evaluation.md#reading-model).
 
 ## Stroke order
 

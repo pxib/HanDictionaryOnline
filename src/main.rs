@@ -11,6 +11,7 @@ mod handwriting;
 mod kanji;
 mod learning;
 mod mora;
+mod morphology;
 mod ocr;
 mod paint;
 mod pitch;

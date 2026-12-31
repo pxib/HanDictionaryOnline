@@ -36,6 +36,8 @@ impl Mode {
 #[derive(Default)]
 pub(super) struct State {
     pub mode: Mode,
+    pub(super) morphology: bool,
+    pub(super) reading_menu: Option<usize>,
     characters: Vec<char>,
     sentences: Option<SentenceSearch>,
     limit: usize,
@@ -53,6 +55,66 @@ struct SentenceSearch {
 
 fn japanese(q: &str) -> bool {
     q.chars().any(|c| c.is_kana() || c.is_kanji())
+}
+
+fn part_of_speech(tag: &str) -> &str {
+    match tag {
+        "ADJ" => "Adjective",
+        "ADP" => "Adposition",
+        "ADV" => "Adverb",
+        "AUX" => "Auxiliary",
+        "CCONJ" => "Coordinating conjunction",
+        "DET" => "Determiner",
+        "INTJ" => "Interjection",
+        "NOUN" => "Noun",
+        "NUM" => "Numeral",
+        "PART" => "Particle",
+        "PRON" => "Pronoun",
+        "PROPN" => "Proper noun",
+        "PUNCT" => "Punctuation",
+        "SCONJ" => "Subordinating conjunction",
+        "SYM" => "Symbol",
+        "VERB" => "Verb",
+        "X" => "Other",
+        _ => tag,
+    }
+}
+
+fn morphology_table(ui: &mut Ui, sentence: &str, tokens: &[crate::morphology::Token]) {
+    let chars: Vec<_> = sentence.chars().collect();
+    let columns = |r: Rect| {
+        let w = r.width() * 0.29;
+        [
+            rect(r.min, w - 8., r.height()),
+            rect(r.min + vec2(w, 0.), w - 8., r.height()),
+            rect(r.min + vec2(w * 2., 0.), r.width() - w * 2., r.height()),
+        ]
+    };
+    let header = row(ui, 30.);
+    for (area, label) in columns(header)
+        .into_iter()
+        .zip(["Surface", "Lemma", "Part of speech"])
+    {
+        fit(ui, area, label, bold(14.), MUTED);
+    }
+    for token in tokens {
+        let r = row(ui, 34.);
+        if !ui.is_rect_visible(r) {
+            continue;
+        }
+        let surface: String = chars[token.range.clone()].iter().collect();
+        let [form, lemma, pos] = columns(r);
+        line(ui, r.min, r.right_top());
+        fit(ui, form, &surface, jp(17.), INK);
+        fit(ui, lemma, &token.lemma, jp(17.), INK);
+        fit(ui, pos, part_of_speech(token.pos), font(15.), MUTED);
+        ui.interact(
+            r,
+            ui.scope_id().with(("morphology", token.range.start)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!("{surface} → {}  ·  {}", token.lemma, token.pos));
+    }
 }
 
 fn local_examples(query: &str, mut examples: Vec<Example>) -> Vec<Example> {
@@ -258,9 +320,28 @@ impl App {
     pub(super) fn breakdown(&mut self, ui: &mut Ui) {
         let q = self.searched.clone();
         let mut next = None;
+        let mut picked = None;
         card(ui, |ui| {
-            para(ui, "Sentence breakdown", bold(17.), INK);
-            ui.add_space(10.);
+            let header = row(ui, 32.);
+            let dictionary = reference::available();
+            if dictionary {
+                let label = if self.lookup.morphology {
+                    "Vocabulary"
+                } else {
+                    "Morphology"
+                };
+                let toggle = rect(header.right_top() - vec2(116., 0.), 116., 32.);
+                if button(ui, toggle, label, None, Outline) {
+                    self.lookup.morphology = !self.lookup.morphology;
+                }
+            }
+            let title = if self.lookup.morphology || !dictionary {
+                "Morphology"
+            } else {
+                "Sentence breakdown"
+            };
+            text(ui, header.left_center(), title, bold(17.), INK);
+            ui.add_space(6.);
             let ready = self.sentence_links.prepare(ui.ctx(), &q);
             let layout = self.sentence_links.layout_with_romaji(
                 ui,
@@ -274,20 +355,26 @@ impl App {
             next = self.sentence_links.paint(ui, r.min, &layout, r);
             self.sentence_speaker(ui, rect(r.right_top() - vec2(32., 0.), 32., 32.), &q);
             ui.add_space(9.);
-            if !reference::available() {
-                para(
-                    ui,
-                    "Add reference.bin and restart Kotoba for furigana and word links.",
-                    font(15.),
-                    MUTED,
-                );
-            } else if !ready {
-                para(ui, "Looking up words…", font(15.), MUTED);
+            if !ready {
+                para(ui, "Analyzing sentence…", font(15.), MUTED);
+            } else if !dictionary || self.lookup.morphology {
+                if !dictionary {
+                    para(
+                        ui,
+                        "Add reference.bin and restart Kotoba for furigana and word links.",
+                        font(15.),
+                        MUTED,
+                    );
+                }
+                morphology_table(ui, &q, self.sentence_links.tokens(&q));
             } else if self.sentence_links.vocabulary(&q).next().is_none() {
                 para(ui, "No dictionary words recognized.", font(15.), MUTED);
             } else {
                 let chars: Vec<_> = q.chars().collect();
-                for (range, word, reading) in self.sentence_links.vocabulary(&q) {
+                for (index, (range, word, reading)) in
+                    self.sentence_links.vocabulary(&q).enumerate()
+                {
+                    let options = self.sentence_links.reading_options(&q, index);
                     let r = row(ui, 37.);
                     line(ui, r.min, r.right_top());
                     let response = hit(ui, r);
@@ -308,13 +395,35 @@ impl App {
                         jp(17.),
                         hover_color(&response, INK, RED),
                     );
-                    fit(
-                        ui,
-                        rect(r.min + vec2(col, 0.), col * 0.6 - 8., 37.),
-                        reading,
-                        font(15.),
-                        MUTED,
-                    );
+                    let kana = rect(r.min + vec2(col, 0.), col * 0.6 - 8., 37.);
+                    if let Some(opts) = options {
+                        let open = self.lookup.reading_menu == Some(index);
+                        let toggle = hit(ui, kana)
+                            .on_hover_text(format!("{} · Choose a reading", opts.label()));
+                        if toggle.clicked() {
+                            self.lookup.reading_menu = (!open).then_some(index);
+                        }
+                        let color = if !opts.manual && opts.support.is_some_and(|s| s < 75) {
+                            RED
+                        } else {
+                            GREEN
+                        };
+                        fit(
+                            ui,
+                            rect(kana.min, kana.width() - 17., 37.),
+                            reading,
+                            font(15.),
+                            color,
+                        );
+                        let p = kana.right_center() - vec2(8., 0.);
+                        let y = if open { -2. } else { 2. };
+                        ui.painter().add(egui::Shape::line(
+                            vec![p - vec2(4., y), p + vec2(0., y), p + vec2(4., -y)],
+                            Stroke::new(1.5, color),
+                        ));
+                    } else {
+                        fit(ui, kana, reading, font(15.), MUTED);
+                    }
                     fit(
                         ui,
                         rect(
@@ -330,9 +439,49 @@ impl App {
                     if response.clicked() {
                         next = Some(word.clone());
                     }
+                    if self.lookup.reading_menu == Some(index)
+                        && let Some(opts) = options
+                    {
+                        let label = row(ui, 26.);
+                        text(
+                            ui,
+                            label.left_center(),
+                            &format!("{}  ·  Other readings", opts.label()),
+                            bold(13.),
+                            MUTED,
+                        );
+                        for (choice, (sound, other)) in opts.alternatives.iter().enumerate() {
+                            let area = row(ui, 32.);
+                            let pick = hit(ui, area);
+                            let color = hover_color(&pick, INK, RED);
+                            fit(
+                                ui,
+                                rect(area.min + vec2(12., 0.), col - 20., 32.),
+                                sound,
+                                jp(16.),
+                                color,
+                            );
+                            fit(
+                                ui,
+                                rect(area.min + vec2(col, 0.), area.width() - col, 32.),
+                                &other.meanings[0],
+                                font(14.),
+                                color,
+                            );
+                            if pick.clicked() {
+                                picked = Some((index, choice));
+                            }
+                        }
+                        ui.add_space(5.);
+                    }
                 }
             }
         });
+        if let Some((index, choice)) = picked {
+            self.sentence_links.choose_reading(&q, index, choice);
+            self.lookup.reading_menu = None;
+            ui.ctx().request_repaint();
+        }
         if let Some(word) = next {
             self.show_word(word);
         }
