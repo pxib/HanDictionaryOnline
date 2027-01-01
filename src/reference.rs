@@ -10,17 +10,19 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 use wana_kana::ConvertJapanese;
 
 const BUCKETS: usize = 1024;
 const HEADER_SIZE: usize = 4 * (BUCKETS + 1);
+const BUCKET_CACHE_CAP: usize = 64;
 
 struct Index {
     file: Mutex<File>,
     offsets: [u32; BUCKETS + 1],
     keys: Vec<OnceLock<Box<[u32]>>>,
+    cache: Mutex<Vec<(usize, Arc<str>)>>,
 }
 
 impl Index {
@@ -43,10 +45,11 @@ impl Index {
             file: Mutex::new(file),
             offsets,
             keys: (0..BUCKETS).map(|_| OnceLock::new()).collect(),
+            cache: Mutex::new(Vec::with_capacity(BUCKET_CACHE_CAP)),
         })
     }
 
-    fn bucket(&self, bucket: usize) -> Option<String> {
+    fn read_bucket(&self, bucket: usize) -> Option<String> {
         let mut file = self.file.lock().ok()?;
         let start = self.offsets[bucket];
         let end = self.offsets[bucket + 1];
@@ -58,10 +61,31 @@ impl Index {
         Some(raw)
     }
 
+    fn bucket(&self, bucket: usize) -> Option<Arc<str>> {
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(pos) = cache.iter().position(|(id, _)| *id == bucket)
+        {
+            let entry = cache.remove(pos);
+            let data = Arc::clone(&entry.1);
+            cache.push(entry);
+            return Some(data);
+        }
+        let data: Arc<str> = Arc::from(self.read_bucket(bucket)?);
+        if let Ok(mut cache) = self.cache.lock() {
+            if let Some(pos) = cache.iter().position(|(id, _)| *id == bucket) {
+                cache.remove(pos);
+            } else if cache.len() >= BUCKET_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push((bucket, Arc::clone(&data)));
+        }
+        Some(data)
+    }
+
     // Most spans and possible verb stems in a sentence are absent. Remember
     // compact fingerprints on the first read instead of repeatedly inflating
     // a whole bucket for misses. Hits still require an exact key comparison.
-    fn bucket_for(&self, bucket: usize, key: &str) -> Option<String> {
+    fn bucket_for(&self, bucket: usize, key: &str) -> Option<Arc<str>> {
         fn fingerprint(key: &str) -> u32 {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut hash = DefaultHasher::new();
@@ -111,7 +135,7 @@ pub fn example_pairs() -> &'static [[String; 3]] {
             return pairs;
         };
         for bucket in 0..BUCKETS {
-            let Some(raw) = index.bucket(bucket) else {
+            let Some(raw) = index.read_bucket(bucket) else {
                 continue;
             };
             for line in raw.lines().filter(|s| s.contains("\"examples\"")) {
@@ -261,6 +285,30 @@ pub(crate) fn find(term: &str, reading: &str, meaning: &str) -> Option<Entry> {
     Some(entry)
 }
 
+pub(crate) fn particle_romaji(particle: char) -> Option<&'static str> {
+    match particle {
+        'は' => Some("wa"),
+        'へ' => Some("e"),
+        'を' => Some("o"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_decimal_digit(ch: char) -> bool {
+    ch.is_ascii_digit() || ('０'..='９').contains(&ch)
+}
+
+pub(crate) fn is_polite_thanks_kanji(s: &str) -> bool {
+    matches!(s, "有難う御座いました" | "ありがとう御座いました")
+}
+
+pub(crate) fn is_common_particle(s: &str) -> bool {
+    matches!(
+        s,
+        "は" | "が" | "を" | "に" | "へ" | "で" | "と" | "の" | "も" | "か" | "ね" | "よ"
+    )
+}
+
 /// Find readable lexical boundaries using matching written forms and readings.
 /// Full dictionary entries compete with shorter words, so a dictionary entry
 /// for an entire compound does not prevent meaningful internal boundaries.
@@ -277,6 +325,8 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
         }
         ("かどうか", "かどうか") => return "ka dou ka".into(),
         ("三日三晩", "みっかみばん") => return "mikka miban".into(),
+        ("ばかりか", "ばかりか") => return "bakari ka".into(),
+        ("どころか", "どころか") => return "dokoro ka".into(),
         _ => {}
     }
 
@@ -317,6 +367,21 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
         && local_matches(base).iter().any(|word| word.reading.to_hiragana() == sound)
     {
         return format!("{} uirusu", segmented_romaji(base, sound));
+    }
+    for tail in ["ある", "あった", "あります", "ありました"] {
+        if let Some(prefix) = term.strip_suffix(&format!("つつ{tail}"))
+            && let Some(sound) = reading.to_hiragana().strip_suffix(&format!("つつ{tail}"))
+        {
+            return if prefix.is_empty() {
+                format!("tsutsu {}", tail.to_romaji())
+            } else {
+                format!(
+                    "{} tsutsu {}",
+                    segmented_romaji(prefix, sound),
+                    tail.to_romaji()
+                )
+            };
+        }
     }
     // These constructions can be linked as one entry even when する is inflected.
     for (kana, kanji, roman) in [("ように", "様に", "you"), ("ことに", "事に", "koto")] {
@@ -378,12 +443,8 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
             word.reading == rest && word.pos.iter().any(|pos| pos.starts_with('v'))
         }))
     {
-        let roman = match particle {
-            'は' => "wa".into(),
-            'へ' => "e".into(),
-            'を' => "o".into(),
-            _ => particle.to_string().to_romaji(),
-        };
+        let roman = particle_romaji(particle)
+            .map_or_else(|| particle.to_string().to_romaji(), str::to_owned);
         return format!("{roman} {}", segmented_romaji(chars.as_str(), rest));
     }
     let mut segmenter = RomajiSegmenter::default();
@@ -542,10 +603,7 @@ impl<'a> RomajiSegmenter<'a> {
         let mut best: Option<Segmentation> = None;
         for end in ends.collect::<Vec<_>>().into_iter().rev() {
             let prefix = &term[..end];
-            let particle = matches!(
-                prefix,
-                "は" | "が" | "を" | "に" | "へ" | "で" | "と" | "の" | "も" | "か" | "ね" | "よ"
-            );
+            let particle = is_common_particle(prefix);
             let mut candidates = self
                 .candidates
                 .entry(prefix)
@@ -596,13 +654,16 @@ impl<'a> RomajiSegmenter<'a> {
                 {
                     continue;
                 }
-                let roman = match (particle, prefix) {
-                    (true, "は") => "wa".to_owned(),
-                    (true, "へ") => "e".to_owned(),
-                    (true, "を") => "o".to_owned(),
-                    _ => candidate
+                let roman = if particle {
+                    prefix
+                        .chars()
+                        .next()
+                        .and_then(particle_romaji)
+                        .map_or_else(|| candidate.reading.to_romaji(), str::to_owned)
+                } else {
+                    candidate
                         .roman
-                        .unwrap_or_else(|| candidate.reading.to_romaji()),
+                        .unwrap_or_else(|| candidate.reading.to_romaji())
                 };
                 tail.insert(0, roman);
                 best = Some((total, tail));
@@ -888,7 +949,17 @@ pub fn conjugated_reading(surface: &str, word: &Word) -> Option<String> {
             let read = readings.iter().find(|read| read.label == form.label)?;
             read.variants.get(index).cloned()
         });
-    basic.or_else(|| {
+    basic
+        .or_else(|| {
+            conjugation::inflect_reading(
+                &word.term,
+                &word.reading,
+                classes,
+                reading_classes,
+                &surface,
+            )
+        })
+        .or_else(|| {
         let readings = advanced::forms(&word.reading, reading_classes, word.transitive());
         if let Some(reading) = readings
             .iter()
@@ -1195,5 +1266,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Details::new(old).kanji[0].0, '猫');
+    }
+
+    #[test]
+    fn bucket_cache_returns_consistent_entries() {
+        if !available() {
+            return;
+        }
+        let index = INDEX.as_ref().unwrap();
+        let bucket = "食べる"
+            .bytes()
+            .enumerate()
+            .map(|(i, b)| (i + 1) * b as usize)
+            .sum::<usize>()
+            % BUCKETS;
+        let first = index.bucket_for(bucket, "食べる").unwrap();
+        let second = index.bucket_for(bucket, "食べる").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(local_matches("食べる"), local_matches("食べる"));
     }
 }

@@ -57,9 +57,9 @@ impl App {
                 self.library.sentences.remove(index);
                 self.notify("Sentence unpinned");
             } else if let Some(example) = make().filter(|e| e.valid()) {
-                self.library
-                    .sentences
-                    .push(crate::sentences::Pinned::new(word, example));
+                let mut pinned = crate::sentences::Pinned::new(word, example);
+                pinned.readings = self.sentence_links.overrides_for(&pinned.example.ja);
+                self.library.sentences.push(pinned);
                 self.sentence_tab = true;
                 self.notify("Pinned to Dashboard · Sentences");
             } else {
@@ -337,11 +337,14 @@ impl App {
             ui.ctx().request_repaint();
             return true;
         }
+        let is_active = self.pronunciation.as_ref().is_some_and(|pending| {
+            matches!(&pending.utterance, audio::Utterance::Word { term, .. } if term == &word.term)
+        });
         let audio_label = match self.pronunciation.as_ref().filter(|pending| {
             matches!(&pending.utterance, audio::Utterance::Word { term, .. } if term == &word.term)
         }) {
-            Some(pending) if pending.is_playing() => "Playing…",
-            Some(_) => "Loading…",
+            Some(pending) if pending.is_playing() => "Stop",
+            Some(_) => "Cancel",
             None => "Pronunciation",
         };
         if button(
@@ -350,29 +353,29 @@ impl App {
             audio_label,
             Some(Icon::Speaker),
             Outline,
-        ) && self.pronunciation.is_none()
-        {
-            let reading = if word.reading.is_empty() {
-                state
-                    .details
-                    .entry
-                    .forms
-                    .iter()
-                    .find(|pair| pair[0] == word.term)
-                    .map_or("", |pair| pair[1].as_str())
+        ) {
+            if is_active {
+                self.stop_audio();
             } else {
-                &word.reading
-            };
-            self.pronunciation = Some(audio::play(
-                self.path.with_file_name("audio-cache"),
-                audio::Utterance::Word {
-                    term: word.term.clone(),
-                    reading: reading.to_owned(),
-                },
-                self.library.tts_layers,
-                ui.ctx().clone(),
-            ));
-            ui.ctx().request_repaint();
+                let reading = if word.reading.is_empty() {
+                    state
+                        .details
+                        .entry
+                        .forms
+                        .iter()
+                        .find(|pair| pair[0] == word.term)
+                        .map_or("", |pair| pair[1].as_str())
+                } else {
+                    &word.reading
+                };
+                self.play_audio(
+                    ui.ctx(),
+                    audio::Utterance::Word {
+                        term: word.term.clone(),
+                        reading: reading.to_owned(),
+                    },
+                );
+            }
         }
         if button(
             ui,
@@ -964,7 +967,7 @@ fn conjugation_dialog_body(ui: &mut Ui, state: &mut WordPage) -> bool {
                     dropdown_value(ui, &mut state.conjugation_group, 0, "All forms");
                     for (group, label) in Group::OPTIONS {
                         if available & group.bit() != 0 {
-                            dropdown_value(ui, &mut state.conjugation_group, group.bit(), *label);
+                            dropdown_value(ui, &mut state.conjugation_group, group.bit(), label);
                         }
                     }
                 },

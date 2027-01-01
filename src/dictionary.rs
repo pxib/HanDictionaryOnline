@@ -6,7 +6,15 @@ use crate::{
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::Deserialize;
-use std::{sync::mpsc, thread, time::Duration};
+use std::{
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 use unicode_normalization::UnicodeNormalization;
 use wana_kana::ConvertJapanese;
 
@@ -213,19 +221,23 @@ fn lookup(query: &str) -> Result<Vec<Word>, ureq::Error> {
     lookup_page(query, 1)
 }
 
+pub(crate) fn http_agent() -> &'static ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .user_agent("Kotoba/0.1 (desktop dictionary)")
+            .build()
+            .into()
+    });
+    &AGENT
+}
+
 fn lookup_page(query: &str, page: u32) -> Result<Vec<Word>, ureq::Error> {
     let url = format!(
         "https://jisho.org/api/v1/search/words?keyword={}&page={page}",
         utf8_percent_encode(query, NON_ALPHANUMERIC)
     );
-    let response = ureq::get(&url)
-        .config()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .header("User-Agent", "Kotoba/0.1 (desktop dictionary)")
-        .call()?
-        .body_mut()
-        .read_json()?;
+    let response = http_agent().get(&url).call()?.body_mut().read_json()?;
     Ok(parse(response, query))
 }
 
@@ -293,10 +305,20 @@ fn verify_online(word: &mut Word, candidates: &conjugation::Candidates, surface:
     }
 }
 
+#[cfg(test)]
 fn online_deinflection(
     words: &mut Vec<Word>,
     query: &str,
     lookup_base: impl Fn(&str) -> Result<Vec<Word>, ureq::Error> + Sync,
+) {
+    online_deinflection_inner(words, query, lookup_base, &AtomicBool::new(false));
+}
+
+fn online_deinflection_inner(
+    words: &mut Vec<Word>,
+    query: &str,
+    lookup_base: impl Fn(&str) -> Result<Vec<Word>, ureq::Error> + Sync,
+    cancel: &AtomicBool,
 ) {
     let surface = inflection_surface(query);
     if !(2..=90).contains(&surface.chars().count())
@@ -320,6 +342,9 @@ fn online_deinflection(
         .collect();
     bases.sort_by_key(|base| (!candidates.by_base.contains_key(*base), *base));
     for batch in bases.chunks(4) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let results = thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
@@ -352,22 +377,56 @@ fn online_deinflection(
     }
 }
 
-pub type Pending = mpsc::Receiver<Result<(Vec<Word>, bool), String>>;
+pub struct Pending {
+    rx: mpsc::Receiver<Result<(Vec<Word>, bool), String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Pending {
+    pub fn try_recv(&self) -> Result<Result<(Vec<Word>, bool), String>, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_receiver(rx: mpsc::Receiver<Result<(Vec<Word>, bool), String>>) -> Self {
+        Self {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 pub fn search(query: String, ctx: egui::Context) -> Pending {
     let (send, receive) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&cancel);
     thread::spawn(move || {
         let local = crate::reference::deinflected_matches(&query);
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         if !local.is_empty() {
             if send.send(Ok((local.clone(), false))).is_err() {
                 return;
             }
             ctx.request_repaint();
         }
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         let result = match lookup(&query) {
             Ok(mut words) => {
                 if !reference::available() {
-                    online_deinflection(&mut words, &query, lookup);
+                    online_deinflection_inner(&mut words, &query, lookup, &cancelled);
+                }
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
                 }
                 for word in local {
                     if let Some(existing) = words.iter_mut().find(|w| w.same(&word)) {
@@ -381,11 +440,32 @@ pub fn search(query: String, ctx: egui::Context) -> Pending {
             }
             Err(err) => Err(err.to_string()),
         };
-        if send.send(result).is_ok() {
+        if !cancelled.load(Ordering::Relaxed) && send.send(result).is_ok() {
             ctx.request_repaint();
         }
     });
-    receive
+    Pending {
+        rx: receive,
+        cancel,
+    }
+}
+
+pub fn frequency_rank(term: &str) -> Option<usize> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static RANKS: OnceLock<HashMap<&str, usize>> = OnceLock::new();
+    let ranks = RANKS.get_or_init(|| {
+        include_str!("../assets/ja_50k.txt")
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let (spelling, _) = line.rsplit_once(' ')?;
+                Some((spelling, index + 1))
+            })
+            .collect()
+    });
+    ranks.get(term).copied()
 }
 
 #[cfg(test)]
@@ -496,22 +576,5 @@ mod tests {
                 .any(|word| word.term == "食べる" && verified_match(word, "食べました"))
         );
     }
-}
-pub fn frequency_rank(term: &str) -> Option<usize> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-
-    static RANKS: OnceLock<HashMap<&str, usize>> = OnceLock::new();
-    let ranks = RANKS.get_or_init(|| {
-        include_str!("../assets/ja_50k.txt")
-            .lines()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                let (spelling, _) = line.rsplit_once(' ')?;
-                Some((spelling, index + 1))
-            })
-            .collect()
-    });
-    ranks.get(term).copied()
 }
 

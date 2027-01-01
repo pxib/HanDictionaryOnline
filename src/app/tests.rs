@@ -1374,7 +1374,7 @@ fn animations_settle_and_can_be_disabled() {
     app.go(Page::Dictionary);
     app.searched = "test".into();
     let (_sender, receiver) = std::sync::mpsc::channel();
-    app.pending = Some(receiver);
+    app.pending = Some(dictionary::Pending::from_receiver(receiver));
     for _ in 0..5 {
         repaint(&mut app);
     }
@@ -1711,7 +1711,7 @@ fn offline_lookup_and_save() {
     app.searched = app.query.clone();
     app.results = app.library.local(&app.query);
     let (tx, rx) = std::sync::mpsc::channel();
-    app.pending = Some(rx);
+    app.pending = Some(dictionary::Pending::from_receiver(rx));
     tx.send(Err("offline".to_owned())).unwrap();
     frame(&ctx, &mut app, 1180, 780, vec![]);
     assert_eq!(app.results[0].term, "桜");
@@ -1729,7 +1729,7 @@ fn inflected_results_arrive_before_network_response() {
     let mut app = test_app(&ctx, tmp.path().join("test.json"));
     app.searched = "食べました".into();
     let (tx, rx) = std::sync::mpsc::channel();
-    app.pending = Some(rx);
+    app.pending = Some(dictionary::Pending::from_receiver(rx));
     tx.send(Ok((
         crate::reference::deinflected_matches(&app.searched),
         false,
@@ -1758,7 +1758,7 @@ fn verified_matches_group_other_results_without_hiding_exact_entries() {
     let unrelated = Word::new("別", "べつ", "Unrelated result", "Noun");
     app.results = vec![exact.clone()];
     let (send, receive) = std::sync::mpsc::channel();
-    app.pending = Some(receive);
+    app.pending = Some(dictionary::Pending::from_receiver(receive));
     send.send(Ok((vec![recovered.clone()], false))).unwrap();
     app.poll();
     assert_eq!(app.results[0], recovered);
@@ -1797,7 +1797,7 @@ fn deconjugation_breakdown_is_visible_only_for_matched_entries() {
         .unwrap();
     app.results = vec![direct.clone()];
     let (send, receive) = std::sync::mpsc::channel();
-    app.pending = Some(receive);
+    app.pending = Some(dictionary::Pending::from_receiver(receive));
     send.send(Ok((vec![local.clone()], false))).unwrap();
     app.poll();
     assert_eq!(app.results.len(), 1);

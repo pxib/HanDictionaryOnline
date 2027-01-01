@@ -13,7 +13,41 @@ pub(super) fn sentence_exact(
     before: &str,
     after: &str,
 ) -> Option<Word> {
-    exact(text, sentence, before, after).map(|candidate| candidate.word)
+    exact(text, sentence, before, after, None).map(|candidate| candidate.word)
+}
+
+pub(super) fn prioritize_senses(
+    entry: &mut Entry,
+    term: &str,
+    reading: &str,
+    before: &str,
+    after: &str,
+) {
+    if term == "中"
+        && reading == "ちゅう"
+        && (before.ends_with(|c: char| c.is_kanji() || c.is_katakana()) || after.starts_with('に'))
+    {
+        let during = after.starts_with('に');
+        entry.senses.sort_by_key(|sense| {
+            let suffix = sense.pos.iter().any(|pos| pos == "suf");
+            let matched = during && sense.examples.iter().any(|[ja, _, _]| ja.contains("中に"));
+            (!suffix, !matched)
+        });
+    } else if term == "日" && reading == "にち" && before.ends_with(context::numeral) {
+        entry.senses.sort_by_key(|sense| {
+            !sense
+                .pos
+                .iter()
+                .any(|pos| matches!(pos.as_str(), "suf" | "ctr"))
+        });
+    } else if entry
+        .forms
+        .first()
+        .is_some_and(|[_, primary]| primary != reading)
+        && !(term == "十" && reading == "とお")
+    {
+        entry.senses.sort_by_key(|sense| sense.readings.is_empty());
+    }
 }
 
 struct Candidate {
@@ -21,7 +55,13 @@ struct Candidate {
     cost: u32,
 }
 
-fn exact(text: &str, sentence: &str, before: &str, after: &str) -> Option<Candidate> {
+fn exact(
+    text: &str,
+    sentence: &str,
+    before: &str,
+    after: &str,
+    head: Option<&crate::morphology::Token>,
+) -> Option<Candidate> {
     let follows_number = before.ends_with(context::numeral);
     let length = text.chars().count();
     let mut entries = records::<Entry>(text);
@@ -37,6 +77,9 @@ fn exact(text: &str, sentence: &str, before: &str, after: &str) -> Option<Candid
         .as_deref()
         .or(compound.as_deref())
         .unwrap_or(preferred);
+    let all_hiragana = text.chars().all(|c| c.is_hiragana());
+    let volitional_aux = head.is_some_and(|t| t.pos == "AUX" && t.lemma == "う")
+        && !after.starts_with(['に', 'な', 'だ', 'で']);
     // The index includes aliases for words normally written in kana.
     // A reverse lookup can also match an incidental reading of unrelated kanji.
     let direct = entries.len();
@@ -61,6 +104,15 @@ fn exact(text: &str, sentence: &str, before: &str, after: &str) -> Option<Candid
         .enumerate()
         .rev()
         .filter_map(|(index, mut entry)| {
+            if all_hiragana
+                && !entry.common
+                && entry
+                    .forms
+                    .first()
+                    .is_some_and(|[t, _]| t.chars().any(|c| c.is_katakana()))
+            {
+                return None;
+            }
             let [term, reading] = entry
                 .forms
                 .iter()
@@ -76,17 +128,7 @@ fn exact(text: &str, sentence: &str, before: &str, after: &str) -> Option<Candid
             // For the activity suffix 中, use the following particle to
             // distinguish examples of duration from those of quantity.
             if reading == preferred {
-                if term == "中" && reading == "ちゅう" {
-                    let during = after.starts_with('に');
-                    entry.senses.sort_by_key(|sense| {
-                        let suffix = sense.pos.iter().any(|pos| pos == "suf");
-                        let matched =
-                            during && sense.examples.iter().any(|[ja, _, _]| ja.contains("中に"));
-                        (!suffix, !matched)
-                    });
-                } else if entry.forms.len() > 1 {
-                    entry.senses.sort_by_key(|sense| sense.readings.is_empty());
-                }
+                prioritize_senses(&mut entry, &term, &reading, before, after);
             }
             let example_matches = entry
                 .senses
@@ -102,10 +144,16 @@ fn exact(text: &str, sentence: &str, before: &str, after: &str) -> Option<Candid
                 .pos
                 .iter()
                 .any(|pos| !matches!(pos.as_str(), "pref" | "suf" | "n-pref" | "n-suf" | "ctr"));
+            let aux_match = volitional_aux
+                && word
+                    .pos
+                    .iter()
+                    .any(|pos| matches!(pos.as_str(), "aux" | "aux-v" | "aux-adj"));
             (
                 word.reading == preferred,
                 *example_matches,
                 length == 1 && word.pos.iter().any(|pos| pos == "prt"),
+                aux_match,
                 word.common,
                 matches!(
                     (text, word.term.as_str()),
@@ -158,10 +206,20 @@ fn compound_reading(text: &str, after: &str, entries: &[Entry]) -> Option<String
 }
 
 fn sentence_inflected(text: &str, before: &str, after: &str, lemma: Option<&str>) -> Option<Word> {
-    let candidates: Vec<_> = deinflected_matches(text)
-        .into_iter()
-        .filter(|w| w.common)
-        .collect();
+    let all = deinflected_matches(text);
+    let mut candidates: Vec<_> = all.iter().filter(|w| w.common).cloned().collect();
+    if candidates.is_empty() {
+        let has_kanji = text.chars().any(|c| c.is_kanji() || c == '々');
+        candidates = all
+            .into_iter()
+            .filter(|w| {
+                lemma == Some(w.term.as_str())
+                    || (has_kanji
+                        && w.term.chars().any(|c| c.is_kanji() || c == '々')
+                        && !w.pos.iter().any(|p| p == "exp"))
+            })
+            .collect();
+    }
     if candidates.len() < 2 {
         return candidates.into_iter().next();
     }
@@ -190,19 +248,27 @@ fn sentence_inflected(text: &str, before: &str, after: &str, lemma: Option<&str>
                 (!hint.is_empty()).then_some(word.reading == hint)
             }
         };
-        let primary = records::<Entry>(&word.term).into_iter().any(|e| {
-            e.common
-                && e.forms
-                    .first()
-                    .is_some_and(|[term, reading]| term == &word.term && reading == &word.reading)
+        let entries = records::<Entry>(&word.term);
+        let primary_term = entries.iter().any(|e| {
+            e.forms
+                .first()
+                .is_some_and(|[term, reading]| term == &word.term && reading == &word.reading)
         });
+        let primary_reading = primary_term
+            || entries.iter().any(|e| {
+                e.forms
+                    .first()
+                    .is_some_and(|[_, reading]| reading == &word.reading)
+            });
         (
             match preferred {
                 Some(true) => 0,
                 None => 1,
                 Some(false) => 2,
             },
-            !primary,
+            lemma != Some(word.term.as_str()),
+            !primary_term,
+            !primary_reading,
         )
     })
 }
@@ -212,8 +278,12 @@ fn candidate(
     sentence: &str,
     before: &str,
     after: &str,
-    lemma: Option<&str>,
+    head: Option<&crate::morphology::Token>,
+    exact_head: Option<&crate::morphology::Token>,
 ) -> Option<Candidate> {
+    let lemma = head
+        .filter(|t| matches!(t.pos, "VERB" | "ADJ" | "AUX"))
+        .map(|t| t.lemma.as_str());
     // These dictionary expressions contain a separate particle in running text.
     if matches!(
         text,
@@ -241,13 +311,13 @@ fn candidate(
         return None;
     }
     // JMdict lists the past greeting with ございました written in kana.
-    if matches!(text, "有難う御座いました" | "ありがとう御座いました") {
-        return exact("ありがとうございました", sentence, before, after);
+    if is_polite_thanks_kanji(text) {
+        return exact("ありがとうございました", sentence, before, after, None);
     }
     if text == "でした" && before.ends_with("ません") {
-        return exact("です", sentence, before, after);
+        return exact("です", sentence, before, after, None);
     }
-    let exact = exact(text, sentence, before, after);
+    let exact = exact(text, sentence, before, after, exact_head);
     // Auxiliary forms have unrelated dictionary homophones. Prefer a verified
     // conjugation here, and for uncommon headwords such as 食べられる.
     let auxiliary = (text == "して"
@@ -261,7 +331,8 @@ fn candidate(
         || (after.starts_with(['、', ','])
             && (before.ends_with(['が', 'を', 'へ', 'に', 'は'])
                 || before.ends_with("より")
-                || before.ends_with("から")));
+                || before.ends_with("から")))
+        || exact_head.is_some_and(|t| t.pos == "VERB" && t.lemma != text);
     let prefer_inflection = auxiliary || exact.as_ref().is_none_or(|c| !c.word.common);
     if text.chars().nth(1).is_some()
         && text.ends_with(|ch: char| ch.is_hiragana())
@@ -276,7 +347,17 @@ fn candidate(
         {
             return exact;
         }
-        return Some(Candidate { word, cost: 10 });
+        // A nominalizing の before a case particle is not a sentence-final ending (あるのを).
+        if text.ends_with('の')
+            && after.starts_with(['を', 'が', 'は', 'に', 'で', 'も', 'へ', 'と'])
+            && word.inflection.is_some()
+        {
+            return exact;
+        }
+        return Some(Candidate {
+            cost: if word.common { 10 } else { 14 },
+            word,
+        });
     }
     exact
 }
@@ -285,7 +366,7 @@ fn is_continuative(word: &Word) -> bool {
     word.inflection.as_ref().is_some_and(|form| {
         form.analyses
             .iter()
-            .any(|analysis| analysis.label == "ます stem")
+            .any(|analysis| analysis.label == "ます stem" || analysis.label.ends_with(" · ます stem"))
     })
 }
 
@@ -352,11 +433,7 @@ fn token_cost(candidate: &Candidate, text: &str, before: &str) -> u32 {
     let single = text.chars().nth(1).is_none();
     let attached =
         before.ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '々' | '」' | '』'));
-    if matches!(
-        text,
-        "は" | "も" | "の" | "に" | "を" | "が" | "へ" | "と" | "で" | "か" | "ね" | "よ"
-    ) && word.pos.iter().any(|pos| pos == "prt")
-    {
+    if is_common_particle(text) && word.pos.iter().any(|pos| pos == "prt") {
         return if attached { 3 } else { 16 };
     }
     let mut cost = candidate.cost;
@@ -435,7 +512,7 @@ pub fn sentence_words(
         cuts[token.range.start + 1..token.range.end].fill(true);
     }
     let mut path: Vec<_> = (0..=chars.len()).map(|_| Step::default()).collect();
-    let digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch);
+    let digit = is_decimal_digit;
     let japanese = |ch: char| (ch.is_kana() && ch != '・') || ch.is_kanji() || ch == '々';
     let katakana = |ch: char| ch.is_katakana() && ch != '・';
     let mut start = chars.len();
@@ -451,14 +528,8 @@ pub fn sentence_words(
             // In ３分の１ and ３人前 the next kanji belongs to the
             // fraction or serving count, not a minute or person counter.
             let rest = &sentence[offsets[end]..];
-            if end - start <= 3
-                && chars.get(end).is_some_and(|ch| ch.is_kanji())
-                && !rest.starts_with("人前")
-                && !rest
-                    .strip_prefix("分の")
-                    .is_some_and(|tail| tail.starts_with(context::numeral))
-            {
-                let key: String = chars[start..=end]
+            if end - start <= 3 {
+                let fullwidth_digits: String = chars[start..end]
                     .iter()
                     .map(|&ch| {
                         if ch.is_ascii_digit() {
@@ -468,18 +539,46 @@ pub fn sentence_words(
                         }
                     })
                     .collect();
-                if let Some(word) = sentence_exact(
-                    &key,
-                    sentence,
-                    &sentence[..offsets[start]],
-                    &sentence[offsets[end + 1]..],
-                ) {
-                    path[start] = Step {
-                        cost: path[end + 1].cost,
-                        end: end + 1,
-                        word: Some(word),
-                    };
-                    continue;
+                if let Some(unit) = ["時間", "か月", "ヶ月", "ヵ月", "カ月"]
+                    .into_iter()
+                    .find(|u| rest.starts_with(u))
+                {
+                    let unit_end = end + unit.chars().count();
+                    let key = format!("{fullwidth_digits}{unit}");
+                    if let Some(word) = sentence_exact(
+                        &key,
+                        sentence,
+                        &sentence[..offsets[start]],
+                        &sentence[offsets[unit_end]..],
+                    ) {
+                        path[start] = Step {
+                            cost: path[unit_end].cost,
+                            end: unit_end,
+                            word: Some(word),
+                        };
+                        continue;
+                    }
+                }
+                if chars.get(end).is_some_and(|ch| ch.is_kanji())
+                    && !rest.starts_with("人前")
+                    && !rest
+                        .strip_prefix("分の")
+                        .is_some_and(|tail| tail.starts_with(context::numeral))
+                {
+                    let key = format!("{fullwidth_digits}{}", chars[end]);
+                    if let Some(word) = sentence_exact(
+                        &key,
+                        sentence,
+                        &sentence[..offsets[start]],
+                        &sentence[offsets[end + 1]..],
+                    ) {
+                        path[start] = Step {
+                            cost: path[end + 1].cost,
+                            end: end + 1,
+                            word: Some(word),
+                        };
+                        continue;
+                    }
                 }
             }
             path[start] = Step {
@@ -512,19 +611,19 @@ pub fn sentence_words(
                 best.cost = path[best.end].cost + 16;
             }
         }
-        let lemma = heads[start]
-            .filter(|t| t.pos == "VERB")
-            .map(|t| t.lemma.as_str());
         for end in start + 1..=start + count {
             let text = &sentence[offsets[start]..offsets[end]];
             let after = &sentence[offsets[end]..];
-            let Some(candidate) = candidate(text, sentence, before, after, lemma) else {
+            let exact_head = heads[start].filter(|t| t.range.end == end);
+            let Some(candidate) = candidate(text, sentence, before, after, heads[start], exact_head)
+            else {
                 continue;
             };
             let split = construction_boundary(text, after, &candidate.word);
             let mut cost = token_cost(&candidate, text, before);
-            if cuts[start] || cuts[end] {
-                cost += 6;
+            let cut_penalty = (u32::from(cuts[start]) + u32::from(cuts[end])) * 6;
+            if cut_penalty > 0 {
+                cost += cut_penalty;
             } else if let Some(head) = heads[start]
                 && (head.range.end == end
                     || (matches!(head.pos, "VERB" | "ADJ") && candidate.word.inflection.is_some()))

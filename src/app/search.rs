@@ -342,7 +342,7 @@ impl App {
             };
             text(ui, header.left_center(), title, bold(17.), INK);
             ui.add_space(6.);
-            let ready = self.sentence_links.prepare(ui.ctx(), &q);
+            let ready = self.sentence_links.prepare_priority(ui.ctx(), &q);
             let layout = self.sentence_links.layout_with_romaji(
                 ui,
                 &q,
@@ -478,7 +478,16 @@ impl App {
             }
         });
         if let Some((index, choice)) = picked {
-            self.sentence_links.choose_reading(&q, index, choice);
+            let overrides = self.sentence_links.choose_reading(&q, index, choice);
+            if let Some(pinned) = self
+                .library
+                .sentences
+                .iter_mut()
+                .find(|item| item.example.ja == q)
+            {
+                pinned.readings = overrides;
+                self.save();
+            }
             self.lookup.reading_menu = None;
             ui.ctx().request_repaint();
         }

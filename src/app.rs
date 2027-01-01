@@ -102,6 +102,7 @@ pub struct App {
     lookup: search::State,
     pending: Option<dictionary::Pending>,
     pronunciation: Option<audio::Pending>,
+    audio_cache_stats: Option<(usize, u64)>,
     results: Vec<Word>,
     other_results_open: bool,
     source: String,
@@ -136,6 +137,12 @@ impl App {
         });
         let library = loaded.unwrap_or_default();
         set_animations(ctx, library.animations);
+        let mut examples = crate::sentences::Catalog::default();
+        if crate::reference::available() {
+            examples.start_warm(&library);
+        }
+        let mut sentence_links = sentence_links::SentenceLinks::default();
+        sentence_links.sync_overrides(&library.sentences);
         Self {
             library,
             last_view: None,
@@ -156,6 +163,7 @@ impl App {
             lookup: Default::default(),
             pending: None,
             pronunciation: None,
+            audio_cache_stats: None,
             results: Vec::new(),
             other_results_open: false,
             source: String::new(),
@@ -172,8 +180,8 @@ impl App {
             filter: String::new(),
             trail: vec![],
             next_detail_id: 0,
-            sentence_links: Default::default(),
-            examples: Default::default(),
+            sentence_links,
+            examples,
             dashboard_summary: None,
             sentence_tab: false,
             last_copy: None,
@@ -244,6 +252,36 @@ impl App {
         }
         self.toasts.push((s.into(), now + Duration::from_secs(2), None));
     }
+    fn audio_cache_dir(&self) -> PathBuf {
+        self.path.with_file_name("audio-cache")
+    }
+
+    fn stop_audio(&mut self) {
+        if let Some(pending) = self.pronunciation.take() {
+            pending.stop();
+        }
+        if let Some(q) = self
+            .quiz
+            .as_mut()
+            .and_then(|quiz| quiz.questions.get_mut(quiz.index))
+            && q.playback == Playback::Waiting
+        {
+            q.playback = Playback::Idle;
+        }
+    }
+
+    fn play_audio(&mut self, ctx: &Context, utterance: audio::Utterance) {
+        self.stop_audio();
+        self.audio_cache_stats = None;
+        self.pronunciation = Some(audio::play(
+            self.audio_cache_dir(),
+            utterance,
+            self.library.tts_layers,
+            ctx.clone(),
+        ));
+        ctx.request_repaint();
+    }
+
     fn sentence_speaker(&mut self, ui: &mut Ui, area: Rect, sentence: &str) {
         if !ui.is_rect_visible(area) {
             ui.skip_ahead_auto_ids(1);
@@ -254,12 +292,11 @@ impl App {
         });
         let response = hit(ui, area);
         let label = match active {
-            Some(pending) if pending.is_playing() => "Playing sentence…",
-            Some(_) => "Loading sentence…",
+            Some(pending) if pending.is_playing() => "Playing sentence… (click to stop)",
+            Some(_) => "Loading sentence… (click to cancel)",
             None if self.library.tts_layers == audio::TtsLayers::JishoOnly => {
                 "Sentence playback requires Edge TTS or Windows TTS"
             }
-            None if self.pronunciation.is_some() => "Wait for pronunciation to finish",
             None => "Play Japanese sentence",
         };
         let color = if active.is_some() {
@@ -274,23 +311,22 @@ impl App {
         } else {
             icon(ui, Icon::Speaker, area.center(), 18., color);
         }
-        if response.clicked() && self.pronunciation.is_none() {
-            if self.library.tts_layers == audio::TtsLayers::JishoOnly {
+        if response.clicked() {
+            if active.is_some() {
+                self.stop_audio();
+            } else if self.library.tts_layers == audio::TtsLayers::JishoOnly {
                 self.notify(label);
             } else {
-                self.pronunciation = Some(audio::play(
-                    self.path.with_file_name("audio-cache"),
-                    audio::Utterance::Sentence(sentence.to_owned()),
-                    self.library.tts_layers,
-                    ui.ctx().clone(),
-                ));
-                ui.ctx().request_repaint();
+                self.play_audio(ui.ctx(), audio::Utterance::Sentence(sentence.to_owned()));
             }
         }
         response.on_hover_text(label);
     }
     fn go(&mut self, page: Page) {
         self.dashboard_summary = None;
+        if page == Page::Settings {
+            self.audio_cache_stats = None;
+        }
         self.trail.clear();
         self.page = page;
         self.list_page = 0;
@@ -427,6 +463,9 @@ impl App {
         self.poll_jlpt();
         self.poll();
         self.lookup.poll();
+        if self.examples.poll_warm() && self.page == Page::Dashboard {
+            self.dashboard_summary = None;
+        }
         if let Some(pending) = &self.pronunciation {
             let finished = match pending.result.try_recv() {
                 Ok(result) => Some(result),
@@ -743,13 +782,46 @@ impl App {
         if previous != self.library.tts_layers {
             self.save();
         }
-        text(
+        let cache_dir = self.audio_cache_dir();
+        let (cached_files, cached_bytes) = *self
+            .audio_cache_stats
+            .get_or_insert_with(|| audio::cache_stats(&cache_dir));
+        let note = if cached_files > 0 {
+            let size = if cached_bytes >= 1024 * 1024 {
+                format!("{:.1} MiB", cached_bytes as f64 / (1024. * 1024.))
+            } else {
+                format!("{:.0} KiB", (cached_bytes as f64 / 1024.).max(1.))
+            };
+            format!(
+                "Edge TTS uses an online Japanese neural voice  ·  {cached_files} cached ({size})"
+            )
+        } else {
+            "Edge TTS uses an online Japanese neural voice.".to_owned()
+        };
+        fit(
             ui,
-            p + vec2(0., 102.),
-            "Edge TTS uses an online Japanese neural voice.",
+            rect(p + vec2(0., 88.), r.width() - 48., 28.),
+            &note,
             font(15.),
             MUTED,
         );
+        if cached_files > 0
+            && button(
+                ui,
+                rect(r.right_top() + vec2(-188., 44.), 164., 38.),
+                "Clear audio cache",
+                None,
+                Outline,
+            )
+        {
+            match audio::clear_cache(&cache_dir) {
+                Ok(()) => {
+                    self.audio_cache_stats = Some((0, 0));
+                    self.notify("Audio cache cleared");
+                }
+                Err(err) => self.notify(format!("Could not clear audio cache — {err}")),
+            }
+        }
         ui.add_space(16.);
         let r = row(ui, 114.);
         panel(ui, r);

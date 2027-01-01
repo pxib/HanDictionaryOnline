@@ -9,7 +9,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
 };
 use unicode_normalization::UnicodeNormalization;
 use wana_kana::{ConvertJapanese, IsJapaneseChar};
@@ -114,10 +114,20 @@ impl Example {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadingOverride {
+    pub start: usize,
+    pub end: usize,
+    pub term: String,
+    pub reading: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Pinned {
     pub example: Example,
     pub word: Word,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readings: Vec<ReadingOverride>,
 }
 
 impl Pinned {
@@ -125,6 +135,7 @@ impl Pinned {
         Self {
             example,
             word: Word::new(&word.term, &word.reading, &word.meanings[0], &word.kind),
+            readings: Vec::new(),
         }
     }
 }
@@ -133,11 +144,33 @@ pub fn word_id(word: &Word) -> String {
     format!("{}:{}{}", word.term.len(), word.term, word.reading)
 }
 
+type PreparedExamples = Vec<(Example, [bool; 6])>;
+type WarmExamples = HashMap<String, PreparedExamples>;
+
 #[derive(Default)]
 pub struct Catalog {
     // A small, stable selection per saved word. No full dictionary entries or audio.
-    local: HashMap<String, Vec<(Example, [bool; 6])>>,
+    local: HashMap<String, PreparedExamples>,
     featured: Vec<(Word, Example)>,
+    warm: Option<mpsc::Receiver<WarmExamples>>,
+}
+
+fn prepare_word_examples(word: &Word, featured: &[(Word, Example)]) -> PreparedExamples {
+    let mut pairs = examples(word);
+    pairs.extend(
+        featured
+            .iter()
+            .filter(|(f, example)| word.same(f) || example.focus(word))
+            .map(|(_, example)| example.clone()),
+    );
+    // Compute the word boundaries once, outside the UI repaint loop.
+    pairs
+        .into_iter()
+        .map(|e| {
+            let eligible = e.eligible(word);
+            (e, eligible)
+        })
+        .collect()
 }
 
 fn examples(word: &Word) -> Vec<Example> {
@@ -164,7 +197,71 @@ fn examples(word: &Word) -> Vec<Example> {
 }
 
 impl Catalog {
+    fn ensure_featured(&mut self) {
+        if self.featured.is_empty() {
+            self.featured = data::featured()
+                .into_iter()
+                .map(|(word, ja, en)| (word, Example::local(ja, en, "")))
+                .collect();
+        }
+    }
+
+    /// Precompute local example selections in the background without requesting
+    /// UI repaints, keeping the first Dashboard frame responsive.
+    pub fn start_warm(&mut self, library: &Library) {
+        if !reference::available() || self.warm.is_some() {
+            return;
+        }
+        self.ensure_featured();
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for word in library.lists.iter().flat_map(|list| &list.words) {
+            let id = word_id(word);
+            if !self.local.contains_key(&id) && seen.insert(id.clone()) {
+                pending.push((id, word.clone()));
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let featured = self.featured.clone();
+        let (tx, rx) = mpsc::channel();
+        self.warm = Some(rx);
+        std::thread::spawn(move || {
+            let mut prepared = HashMap::with_capacity(pending.len());
+            for (id, word) in pending {
+                prepared.insert(id, prepare_word_examples(&word, &featured));
+            }
+            let _ = tx.send(prepared);
+        });
+    }
+
+    pub fn poll_warm(&mut self) -> bool {
+        let Some(rx) = &self.warm else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(prepared) => {
+                self.warm = None;
+                let mut added = false;
+                for (id, entries) in prepared {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = self.local.entry(id) {
+                        slot.insert(entries);
+                        added = true;
+                    }
+                }
+                added
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.warm = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
     pub fn pool<'a>(&'a mut self, library: &'a Library, list: Option<usize>) -> Vec<Target<'a>> {
+        self.poll_warm();
         let words = library
             .lists
             .iter()
@@ -177,34 +274,15 @@ impl Catalog {
             .filter(|t| t.skill == Skill::Meaning)
             .map(|t| (t.id.clone(), t.word))
             .collect();
-        if self.featured.is_empty() {
-            self.featured = data::featured()
-                .into_iter()
-                .map(|(word, ja, en)| (word, Example::local(ja, en, "")))
-                .collect();
-        }
+        self.ensure_featured();
         let active: HashSet<_> = anchors.iter().map(|(id, _)| id.as_str()).collect();
         if list.is_none() {
             self.local.retain(|id, _| active.contains(id.as_str()));
         }
         for (id, word) in &anchors {
             if !self.local.contains_key(id) {
-                let mut pairs = examples(word);
-                pairs.extend(
-                    self.featured
-                        .iter()
-                        .filter(|(featured, example)| word.same(featured) || example.focus(word))
-                        .map(|(_, example)| example.clone()),
-                );
-                // Compute the word boundaries once, outside the UI repaint loop.
-                let prepared = pairs
-                    .into_iter()
-                    .map(|e| {
-                        let eligible = e.eligible(word);
-                        (e, eligible)
-                    })
-                    .collect();
-                self.local.insert(id.clone(), prepared);
+                self.local
+                    .insert(id.clone(), prepare_word_examples(word, &self.featured));
             }
         }
 
@@ -514,5 +592,38 @@ mod tests {
                 .get("sentences")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pinned_reading_overrides_round_trip_and_omit_when_empty() {
+        let mut library = Library::default();
+        library.lists.clear();
+        let word = Word::new("研究", "けんきゅう", "Research", "Noun");
+        let plain = Pinned::new(
+            &word,
+            Example::local("研究を行う。", "Conduct research.", ""),
+        );
+        let serialized_plain = serde_json::to_value(&plain).unwrap();
+        assert!(serialized_plain.get("readings").is_none());
+
+        let mut custom = Pinned::new(
+            &word,
+            Example::local("研究も行った。", "Conducted research too.", ""),
+        );
+        custom.readings.push(ReadingOverride {
+            start: 3,
+            end: 6,
+            term: "行く".into(),
+            reading: "いった".into(),
+        });
+        library.sentences.push(plain);
+        library.sentences.push(custom);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.json");
+        library.save(&path).unwrap();
+        let loaded = Library::load(&path).unwrap();
+        assert!(loaded.sentences[0].readings.is_empty());
+        assert_eq!(loaded.sentences[1].readings.len(), 1);
+        assert_eq!(loaded.sentences[1].readings[0].reading, "いった");
     }
 }

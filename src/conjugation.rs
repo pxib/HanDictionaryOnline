@@ -307,6 +307,12 @@ fn rule_analysis(
                 "た" => Some("past"),
                 "て" => Some("te-form"),
                 "れば" => Some("conditional"),
+                "よう" => Some("volitional"),
+                "ましょう" => Some("polite volitional"),
+                "ろ" | "よ" => Some("imperative"),
+                "ざる" | "ぬ" => Some("literary negative"),
+                "ず" => Some("negative continuative"),
+                "" => Some("ます stem"),
                 _ => None,
             });
         if let Some(inflection) = inflection {
@@ -880,12 +886,100 @@ fn add_derived_forms(
     stem: &str,
     label: &'static str,
 ) {
-    let endings = ["る", "た", "て", "れば"]
-        .into_iter()
-        .chain(POLITE.iter().chain(NEGATIVE).map(|&(ending, _)| ending));
+    let endings = [
+        "る",
+        "た",
+        "て",
+        "れば",
+        "よう",
+        "ましょう",
+        "ざる",
+        "ず",
+        "ぬ",
+    ]
+    .into_iter()
+    .chain(POLITE.iter().chain(NEGATIVE).map(|&(ending, _)| ending));
     for ending in endings {
         add(class, dictionary_ending, stem, ending, label);
     }
+    if label == "causative" {
+        for ending in ["ろ", "よ"] {
+            add(class, dictionary_ending, stem, ending, label);
+        }
+    }
+    if label != "potential" || matches!(stem, "でき" | "出来") {
+        add(class, dictionary_ending, stem, "", label);
+    }
+}
+
+/// Pair an inflected surface with the matching kana form across all rules,
+/// including derived-stem endings omitted from conjugation charts.
+pub fn inflect_reading(
+    term: &str,
+    reading: &str,
+    classes: u64,
+    reading_classes: u64,
+    surface: &str,
+) -> Option<String> {
+    use crate::dictionary::normalize;
+    if classes == 0 || reading_classes == 0 {
+        return None;
+    }
+    let surface_norm = normalize(surface);
+    let term_norm = normalize(term);
+    let reading_norm = normalize(reading);
+    fn strip_valid<'a>(base: &'a str, class: Class, dict_ending: &str) -> Option<&'a str> {
+        let prefix = base.strip_suffix(dict_ending).or_else(|| {
+            (class == Class::Aru && dict_ending == "ある" && matches!(base, "有る" | "在る"))
+                .then_some("")
+        })?;
+        if prefix.is_empty() && matches!(class, Class::Ichidan | Class::Kureru | Class::SuruNoun) {
+            return None;
+        }
+        Some(prefix)
+    }
+    let mut direct = None;
+    visit_rules(|class, dict_ending, stem, ending, _| {
+        if direct.is_some() || reading_classes & class.bit() == 0 {
+            return;
+        }
+        if let Some(prefix) = strip_valid(&reading_norm, class, dict_ending)
+            && format!("{prefix}{stem}{ending}") == surface_norm
+        {
+            direct = Some(format!("{prefix}{stem}{ending}"));
+        }
+    });
+    if direct.is_some() {
+        return direct;
+    }
+    let mut matched = None;
+    visit_rules(|class, dict_ending, stem, ending, label| {
+        if matched.is_some() || classes & class.bit() == 0 {
+            return;
+        }
+        if let Some(prefix) = strip_valid(&term_norm, class, dict_ending)
+            && format!("{prefix}{stem}{ending}") == surface_norm
+        {
+            matched = Some((class, stem.to_owned(), ending.to_owned(), label));
+        }
+    });
+    let (class, stem, ending, label) = matched?;
+    let mut out = None;
+    visit_rules(|r_class, r_dict_ending, r_stem, r_ending, r_label| {
+        if out.is_some()
+            || r_class != class
+            || r_label != label
+            || r_ending != ending
+            || (class != Class::Kuru && r_stem != stem)
+            || reading_classes & r_class.bit() == 0
+        {
+            return;
+        }
+        if let Some(r_prefix) = strip_valid(&reading_norm, r_class, r_dict_ending) {
+            out = Some(format!("{r_prefix}{r_stem}{r_ending}"));
+        }
+    });
+    out
 }
 
 #[cfg(test)]

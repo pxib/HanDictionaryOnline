@@ -97,7 +97,7 @@ fn fit(rows: &[Example]) -> Option<Classifier> {
         .iter()
         .map(|r| {
             (
-                features(&r.term, &r.left, &r.right),
+                features(&r.term, &r.term, &r.left, &r.right),
                 labels.binary_search(&r.reading).unwrap(),
             )
         })

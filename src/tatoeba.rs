@@ -1,6 +1,6 @@
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
-use std::{sync::mpsc, thread, time::Duration};
+use std::{sync::mpsc, thread};
 
 const ENDPOINT: &str = "https://api.tatoeba.org/v1/sentences";
 
@@ -51,11 +51,8 @@ pub fn fetch(url: String, ctx: egui::Context) -> Pending {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let result = if url.starts_with(&format!("{ENDPOINT}?")) {
-            ureq::get(&url)
-                .config()
-                .timeout_global(Some(Duration::from_secs(10)))
-                .build()
-                .header("User-Agent", "Kotoba/0.1 (desktop dictionary)")
+            crate::dictionary::http_agent()
+                .get(&url)
                 .call()
                 .and_then(|mut response| response.body_mut().read_json::<Page>())
                 .map_err(|err| err.to_string())

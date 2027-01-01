@@ -117,7 +117,7 @@ fn build_preview_curves(out: &Path) {
             encode_curves(&mut data, strokes);
         }
     }
-    forms.push_str("]");
+    forms.push(']');
     fs::write(out.join("variants.rs"), forms).unwrap();
     fs::write(out.join("curves.index"), index).unwrap();
     fs::write(out.join("curves.bin"), data).unwrap();

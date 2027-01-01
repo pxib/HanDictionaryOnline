@@ -4,8 +4,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -13,7 +13,66 @@ use std::{
 };
 
 const MAX_RECORDING_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 100 * 1024 * 1024;
 const EDGE_VOICE: &str = "ja-JP-NanamiNeural";
+static MCI_ALIAS_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+type ActiveChildSlot = Arc<Mutex<Option<Arc<Mutex<Option<std::process::Child>>>>>>;
+
+#[cfg(windows)]
+struct CancelState {
+    cancelled: Arc<AtomicBool>,
+    active_child: ActiveChildSlot,
+}
+
+#[cfg(not(windows))]
+struct CancelState {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelState {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            active_child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Ok(mut slot) = self.active_child.lock()
+            && let Some(child_handle) = slot.take()
+            && let Ok(mut guard) = child_handle.lock()
+            && let Some(child) = guard.as_mut()
+        {
+            let _ = child.kill();
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_child(&self, handle: Option<Arc<Mutex<Option<std::process::Child>>>>) {
+        if let Ok(mut slot) = self.active_child.lock() {
+            *slot = handle;
+        }
+    }
+}
+
+impl Clone for CancelState {
+    fn clone(&self) -> Self {
+        Self {
+            cancelled: Arc::clone(&self.cancelled),
+            #[cfg(windows)]
+            active_child: Arc::clone(&self.active_child),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,11 +132,22 @@ pub struct Pending {
     pub result: mpsc::Receiver<Result<(), String>>,
     pub utterance: Utterance,
     playing: Arc<AtomicBool>,
+    cancel: CancelState,
 }
 
 impl Pending {
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.cancel.stop();
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -89,16 +159,20 @@ pub fn play(
 ) -> Pending {
     let (send, receive) = mpsc::channel();
     let playing = Arc::new(AtomicBool::new(false));
+    let cancel = CancelState::new();
     let flag = playing.clone();
+    let cancel_worker = cancel.clone();
     let request = utterance.clone();
     thread::spawn(move || {
         let (term, reading) = match &request {
             Utterance::Word { term, reading } => (Some(term.as_str()), reading.as_str()),
             Utterance::Sentence(sentence) => (None, sentence.as_str()),
         };
-        let result = pronounce(&cache, term, reading, layers, || {
-            flag.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
+        let result = pronounce(&cache, term, reading, layers, &cancel_worker, || {
+            if !cancel_worker.is_cancelled() {
+                flag.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
         });
         let _ = send.send(result);
         ctx.request_repaint();
@@ -106,6 +180,7 @@ pub fn play(
     Pending {
         result: receive,
         playing,
+        cancel,
         utterance,
     }
 }
@@ -157,6 +232,7 @@ fn cache_path(cache: &Path, term: &str, reading: &str) -> PathBuf {
     cache.join(format!("{}-{}.mp3", encode(term), encode(reading)))
 }
 
+#[cfg(test)]
 fn read_recording(path: &Path) -> Option<Vec<u8>> {
     let metadata = fs::metadata(path).ok()?;
     if metadata.len() == 0 || metadata.len() > MAX_RECORDING_BYTES as u64 {
@@ -165,12 +241,84 @@ fn read_recording(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
+fn is_valid_cached_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_RECORDING_BYTES as u64)
+}
+
+fn collect_mp3_files(dir: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_mp3_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+            && let Ok(meta) = entry.metadata()
+        {
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            out.push((path, meta.len(), modified));
+        }
+    }
+}
+
+pub fn cache_stats(cache: &Path) -> (usize, u64) {
+    let mut files = Vec::new();
+    collect_mp3_files(cache, &mut files);
+    let total = files.iter().map(|(_, len, _)| *len).sum();
+    (files.len(), total)
+}
+
+pub fn clear_cache(cache: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(cache) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn cache_root(dir: &Path) -> &Path {
+    // Edge audio lives under <cache>/edge/<voice>; prune from the shared root.
+    let mut cur = dir;
+    while let Some(name) = cur.file_name().and_then(|s| s.to_str()) {
+        if name == EDGE_VOICE || name == "edge" {
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn prune_cache_to(cache: &Path, max_bytes: u64) {
+    let mut files = Vec::new();
+    collect_mp3_files(cache, &mut files);
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 fn cache_recording(cache: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(cache)?;
     let mut file = tempfile::NamedTempFile::new_in(cache)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
+    prune_cache_to(cache_root(cache), MAX_CACHE_BYTES);
     Ok(())
 }
 
@@ -179,29 +327,38 @@ fn pronounce(
     term: Option<&str>,
     reading: &str,
     layers: TtsLayers,
+    cancel: &CancelState,
     on_playing: impl Fn(),
 ) -> Result<(), String> {
     let reading = reading.trim();
     let mut errors = Vec::new();
     for source in layers.sources() {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let result = match source {
             Source::Jisho => match term {
-                Some(term) => play_recording(cache, term, reading, &on_playing),
+                Some(term) => play_recording(cache, term, reading, cancel, &on_playing),
                 None => continue,
             },
-            Source::Edge => play_edge(cache, term, reading, &on_playing),
+            Source::Edge => play_edge(cache, term, reading, cancel, &on_playing),
             Source::Windows if reading.is_empty() => Err("No reading for Windows TTS".into()),
             Source::Windows => {
                 on_playing();
-                speak_reading(reading)
+                speak_reading(reading, cancel)
             }
         };
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         match result {
             Ok(()) => return Ok(()),
             Err(error) => errors.push(error),
         }
     }
-    if errors.is_empty() {
+    if cancel.is_cancelled() {
+        Ok(())
+    } else if errors.is_empty() {
         Err("Sentence playback requires Edge TTS or Windows TTS".into())
     } else {
         Err(errors.join(". "))
@@ -212,6 +369,7 @@ fn play_recording(
     cache: &Path,
     term: &str,
     reading: &str,
+    cancel: &CancelState,
     on_playing: impl FnOnce(),
 ) -> Result<(), String> {
     let reading = if reading.is_empty() { term } else { reading };
@@ -219,6 +377,7 @@ fn play_recording(
     play_cached(
         cache,
         &path,
+        cancel,
         || download_recording(term, reading),
         on_playing,
     )
@@ -228,6 +387,7 @@ fn play_edge(
     cache: &Path,
     term: Option<&str>,
     reading: &str,
+    cancel: &CancelState,
     on_playing: impl FnOnce(),
 ) -> Result<(), String> {
     if reading.is_empty() {
@@ -238,7 +398,13 @@ fn play_edge(
         Some(term) => cache_path(&cache, term, reading),
         None => sentence_cache_path(&cache, reading),
     };
-    play_cached(&cache, &path, || download_edge(reading), on_playing)
+    play_cached(
+        &cache,
+        &path,
+        cancel,
+        || download_edge(reading, cancel),
+        on_playing,
+    )
 }
 
 fn sentence_cache_path(cache: &Path, sentence: &str) -> PathBuf {
@@ -250,16 +416,24 @@ fn sentence_cache_path(cache: &Path, sentence: &str) -> PathBuf {
     ))
 }
 
-fn download_edge(reading: &str) -> Result<Vec<u8>, String> {
+fn download_edge(reading: &str, cancel: &CancelState) -> Result<Vec<u8>, String> {
     use msedge_tts::tts::{
         SpeechConfig,
         stream::{SynthesizedResponse, tokio_runtime::msedge_tts_split_async},
     };
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "Could not start Edge TTS")?;
+    static RUNTIME: LazyLock<Result<Mutex<tokio::runtime::Runtime>, String>> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(Mutex::new)
+            .map_err(|_| "Could not start Edge TTS".to_owned())
+    });
+    let runtime = RUNTIME
+        .as_ref()
+        .map_err(Clone::clone)?
+        .lock()
+        .map_err(|_| "Could not acquire Edge TTS runtime".to_owned())?;
     let config = SpeechConfig {
         voice_name: "Microsoft Server Speech Text to Speech Voice (ja-JP, NanamiNeural)".into(),
         audio_format: "audio-24khz-48kbitrate-mono-mp3".into(),
@@ -284,6 +458,9 @@ fn download_edge(reading: &str) -> Result<Vec<u8>, String> {
                     .map_err(|error| format!("Edge TTS: {error}"))?;
                 let mut audio = Vec::new();
                 while receiver.can_read().await {
+                    if cancel.is_cancelled() {
+                        return Ok(Vec::new());
+                    }
                     match receiver
                         .read()
                         .await
@@ -304,6 +481,9 @@ fn download_edge(reading: &str) -> Result<Vec<u8>, String> {
             .await
         })
         .map_err(|_| "Edge TTS timed out")??;
+    if cancel.is_cancelled() {
+        return Ok(Vec::new());
+    }
     if audio.is_empty() {
         return Err("Edge TTS returned no audio".into());
     }
@@ -313,72 +493,172 @@ fn download_edge(reading: &str) -> Result<Vec<u8>, String> {
 fn play_cached(
     cache: &Path,
     path: &Path,
+    cancel: &CancelState,
     download: impl FnOnce() -> Result<Vec<u8>, String>,
     on_playing: impl FnOnce(),
 ) -> Result<(), String> {
-    let cached = read_recording(path);
-    let needs_cache = cached.is_none();
-    let bytes = match cached {
-        Some(bytes) => bytes,
-        None => download()?,
-    };
+    if is_valid_cached_file(path) {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        on_playing();
+        return play_mp3_file(path, cancel);
+    }
+    let bytes = download()?;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    if cache_recording(cache, path, &bytes).is_ok() {
+        on_playing();
+        return play_mp3_file(path, cancel);
+    }
     on_playing();
-    play_mp3(&bytes)?;
-    if needs_cache {
-        // A cache write failure must not prevent pronunciation playback.
-        let _ = cache_recording(cache, path, &bytes);
+    play_mp3(&bytes, cancel)
+}
+
+#[cfg(windows)]
+fn speak_reading(reading: &str, cancel: &CancelState) -> Result<(), String> {
+    use std::{
+        io::{BufRead, BufReader},
+        os::windows::process::CommandExt,
+        process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    };
+
+    struct SpeechWorker {
+        child: Arc<Mutex<Option<Child>>>,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+    }
+
+    impl Drop for SpeechWorker {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.child.lock()
+                && let Some(mut child) = guard.take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn spawn_worker() -> Result<SpeechWorker, String> {
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            Add-Type -AssemblyName System.Speech
+            $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            try {
+                $culture = [System.Globalization.CultureInfo]::GetCultureInfo('ja-JP')
+                $voice = $speaker.GetInstalledVoices($culture) | Where-Object { $_.Enabled } | Select-Object -First 1
+                if ($null -eq $voice) {
+                    [Console]::Out.WriteLine('NO_VOICE')
+                    [Console]::Out.Flush()
+                    exit 2
+                }
+                $speaker.SelectVoice($voice.VoiceInfo.Name)
+                [Console]::Out.WriteLine('READY')
+                [Console]::Out.Flush()
+                while ($null -ne ($line = [Console]::In.ReadLine())) {
+                    if ($line.Length -gt 0) {
+                        $speaker.Speak($line)
+                    }
+                    [Console]::Out.WriteLine('DONE')
+                    [Console]::Out.Flush()
+                }
+            } finally {
+                $speaker.Dispose()
+            }
+        "#;
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Could not start Japanese text-to-speech")?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or("Could not connect to Japanese text-to-speech")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("Could not connect to Japanese text-to-speech")?;
+        let mut stdout = BufReader::new(stdout);
+        let mut status = String::new();
+        stdout
+            .read_line(&mut status)
+            .map_err(|_| "Could not start Japanese text-to-speech")?;
+        match status.trim() {
+            "READY" => Ok(SpeechWorker {
+                child: Arc::new(Mutex::new(Some(child))),
+                stdin,
+                stdout,
+            }),
+            "NO_VOICE" => {
+                let _ = child.wait();
+                Err("Install a Japanese speech voice in Windows Settings to use text-to-speech"
+                    .into())
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err("Could not play Japanese text-to-speech".into())
+            }
+        }
+    }
+
+    static WORKER: LazyLock<Mutex<Option<SpeechWorker>>> = LazyLock::new(|| Mutex::new(None));
+    let sanitized = reading.replace(['\r', '\n'], " ");
+    let mut slot = WORKER
+        .lock()
+        .map_err(|_| "Could not access Japanese text-to-speech".to_owned())?;
+    for attempt in 0..2 {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        if slot.is_none() {
+            *slot = Some(spawn_worker()?);
+        }
+        let worker = slot.as_mut().unwrap();
+        cancel.set_child(Some(Arc::clone(&worker.child)));
+        let spoke = (|| -> std::io::Result<bool> {
+            writeln!(worker.stdin, "{sanitized}")?;
+            worker.stdin.flush()?;
+            let mut reply = String::new();
+            let read = worker.stdout.read_line(&mut reply)?;
+            Ok(read > 0 && reply.trim() == "DONE")
+        })();
+        cancel.set_child(None);
+        if cancel.is_cancelled() {
+            *slot = None;
+            return Ok(());
+        }
+        match spoke {
+            Ok(true) => return Ok(()),
+            _ if attempt == 0 => {
+                // Recycle a dead worker once (e.g. killed by a prior cancel).
+                *slot = None;
+            }
+            _ => {
+                *slot = None;
+                return Err("Could not play Japanese text-to-speech".into());
+            }
+        }
     }
     Ok(())
 }
 
-#[cfg(windows)]
-fn speak_reading(reading: &str) -> Result<(), String> {
-    use std::{
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
-    };
-
-    // Pass the reading as data, independently of the PowerShell script.
-    let script = r#"
-        $ErrorActionPreference = 'Stop'
-        Add-Type -AssemblyName System.Speech
-        $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer
-        try {
-            $culture = [System.Globalization.CultureInfo]::GetCultureInfo('ja-JP')
-            $voice = $speaker.GetInstalledVoices($culture) | Where-Object { $_.Enabled } | Select-Object -First 1
-            if ($null -eq $voice) { exit 2 }
-            $speaker.SelectVoice($voice.VoiceInfo.Name)
-            $speaker.Speak($env:KOTOBA_PRONUNCIATION_READING)
-        } finally {
-            $speaker.Dispose()
-        }
-    "#;
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-        .env("KOTOBA_PRONUNCIATION_READING", reading)
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|_| "Could not start Japanese text-to-speech")?;
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(2) => {
-            Err("Install a Japanese speech voice in Windows Settings to use text-to-speech".into())
-        }
-        _ => Err("Could not play Japanese text-to-speech".into()),
-    }
-}
-
 #[cfg(not(windows))]
-fn speak_reading(_: &str) -> Result<(), String> {
+fn speak_reading(_: &str, _: &CancelState) -> Result<(), String> {
     Err("Japanese text-to-speech requires Windows".into())
 }
 
@@ -387,11 +667,8 @@ fn download_recording(term: &str, reading: &str) -> Result<Vec<u8>, String> {
         "https://jisho.org/search/{}",
         utf8_percent_encode(term, NON_ALPHANUMERIC)
     );
-    let mut response = ureq::get(&search)
-        .config()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .header("User-Agent", "Kotoba/0.1 (desktop dictionary)")
+    let mut response = crate::dictionary::http_agent()
+        .get(&search)
         .call()
         .map_err(|_| "Could not reach Jisho for pronunciation")?;
     let html = response
@@ -399,10 +676,8 @@ fn download_recording(term: &str, reading: &str) -> Result<Vec<u8>, String> {
         .read_to_string()
         .map_err(|_| "Could not read Jisho audio information")?;
     let url = recording_url(&html, term, reading).ok_or("No Jisho recording for this reading")?;
-    let mut response = ureq::get(&url)
-        .config()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
+    let mut response = crate::dictionary::http_agent()
+        .get(&url)
         .call()
         .map_err(|_| "Could not download pronunciation")?;
     response
@@ -414,7 +689,7 @@ fn download_recording(term: &str, reading: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn play_mp3(bytes: &[u8]) -> Result<(), String> {
+fn play_mp3_file(path: &Path, cancel: &CancelState) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "winmm")]
@@ -425,36 +700,76 @@ fn play_mp3(bytes: &[u8]) -> Result<(), String> {
     fn command(text: &[u16]) -> u32 {
         unsafe { mciSendStringW(text.as_ptr(), std::ptr::null_mut(), 0, 0) }
     }
+    fn query(text: &[u16]) -> Option<String> {
+        let mut buf = [0u16; 32];
+        let code = unsafe { mciSendStringW(text.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if code != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
 
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let alias = format!(
+        "kotoba_audio_{}",
+        MCI_ALIAS_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let open: Vec<u16> = "open \""
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide())
+        .chain(format!("\" type mpegvideo alias {alias}").encode_utf16())
+        .chain(Some(0))
+        .collect();
+    if command(&open) != 0 {
+        return Err("Could not open pronunciation audio".into());
+    }
+    let close_cmd = wide(&format!("close {alias}"));
+    let start_code = command(&wide(&format!("play {alias}")));
+    if start_code != 0 {
+        command(&close_cmd);
+        return Err("Could not play pronunciation audio".into());
+    }
+    let status_cmd = wide(&format!("status {alias} mode"));
+    while !cancel.is_cancelled() {
+        let Some(mode) = query(&status_cmd) else {
+            break;
+        };
+        if !mode.trim().eq_ignore_ascii_case("playing") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if cancel.is_cancelled() {
+        command(&wide(&format!("stop {alias}")));
+    }
+    command(&close_cmd);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn play_mp3(bytes: &[u8], cancel: &CancelState) -> Result<(), String> {
     let mut file = tempfile::Builder::new()
         .suffix(".mp3")
         .tempfile()
         .map_err(|_| "Could not prepare pronunciation audio")?;
     file.write_all(bytes)
         .map_err(|_| "Could not save pronunciation audio")?;
-    let path = file.into_temp_path();
-    let open: Vec<u16> = "open \""
-        .encode_utf16()
-        .chain(path.as_os_str().encode_wide())
-        .chain("\" type mpegvideo alias kotoba_audio".encode_utf16())
-        .chain(Some(0))
-        .collect();
-    if command(&open) != 0 {
-        return Err("Could not open pronunciation audio".into());
-    }
-    let result = command(&wide("play kotoba_audio wait"));
-    command(&wide("close kotoba_audio"));
-    if result != 0 {
-        return Err("Could not play pronunciation audio".into());
-    }
-    Ok(())
+    play_mp3_file(file.path(), cancel)
 }
 
 #[cfg(not(windows))]
-fn play_mp3(_: &[u8]) -> Result<(), String> {
+fn play_mp3_file(_: &Path, _: &CancelState) -> Result<(), String> {
+    Err("Pronunciation playback requires Windows".into())
+}
+
+#[cfg(not(windows))]
+fn play_mp3(_: &[u8], _: &CancelState) -> Result<(), String> {
     Err("Pronunciation playback requires Windows".into())
 }
 
@@ -472,6 +787,7 @@ mod tests {
             Some("猫"),
             "ねこ",
             TtsLayers::JishoOnly,
+            &CancelState::new(),
             || {},
         )
         .unwrap();
@@ -481,6 +797,7 @@ mod tests {
             Some("猫"),
             "ねこ",
             TtsLayers::JishoOnly,
+            &CancelState::new(),
             || {},
         )
         .unwrap();
@@ -498,6 +815,7 @@ mod tests {
             Some("Kotoba fallback test"),
             "なま",
             TtsLayers::WindowsOnly,
+            &CancelState::new(),
             || {},
         )
         .unwrap();
@@ -509,7 +827,7 @@ mod tests {
     #[test]
     #[ignore = "requires Edge TTS network access"]
     fn live_edge_tts() {
-        let audio = download_edge("ねこ").unwrap();
+        let audio = download_edge("ねこ", &CancelState::new()).unwrap();
         assert!(!audio.is_empty());
     }
 
@@ -518,10 +836,26 @@ mod tests {
     #[cfg(windows)]
     fn live_edge_playback() {
         let cache = tempfile::tempdir().unwrap();
-        pronounce(cache.path(), Some("猫"), "ねこ", TtsLayers::EdgeOnly, || {}).unwrap();
+        pronounce(
+            cache.path(),
+            Some("猫"),
+            "ねこ",
+            TtsLayers::EdgeOnly,
+            &CancelState::new(),
+            || {},
+        )
+        .unwrap();
         let path = cache_path(&cache.path().join("edge").join(EDGE_VOICE), "猫", "ねこ");
         assert!(read_recording(&path).is_some());
-        pronounce(cache.path(), Some("猫"), "ねこ", TtsLayers::EdgeOnly, || {}).unwrap();
+        pronounce(
+            cache.path(),
+            Some("猫"),
+            "ねこ",
+            TtsLayers::EdgeOnly,
+            &CancelState::new(),
+            || {},
+        )
+        .unwrap();
     }
 
     #[test]
@@ -537,6 +871,7 @@ mod tests {
                 None,
                 &sentence,
                 TtsLayers::JishoOnly,
+                &CancelState::new(),
                 || panic!("unexpected playback")
             )
             .is_err()
@@ -549,10 +884,61 @@ mod tests {
     fn live_sentence_playback() {
         let cache = tempfile::tempdir().unwrap();
         let sentence = "さくらんぼは六月か七月に熟す。";
-        pronounce(cache.path(), None, sentence, TtsLayers::Automatic, || {}).unwrap();
+        pronounce(
+            cache.path(),
+            None,
+            sentence,
+            TtsLayers::Automatic,
+            &CancelState::new(),
+            || {},
+        )
+        .unwrap();
         let path = sentence_cache_path(&cache.path().join("edge").join(EDGE_VOICE), sentence);
         assert!(read_recording(&path).is_some());
-        pronounce(cache.path(), None, sentence, TtsLayers::EdgeOnly, || {}).unwrap();
+        pronounce(
+            cache.path(),
+            None,
+            sentence,
+            TtsLayers::EdgeOnly,
+            &CancelState::new(),
+            || {},
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cache_stats_prune_clear_and_cancel() {
+        let cache = tempfile::tempdir().unwrap();
+        assert_eq!(cache_stats(cache.path()), (0, 0));
+        let edge_dir = cache.path().join("edge").join(EDGE_VOICE);
+        let first = cache_path(cache.path(), "猫", "ねこ");
+        let second = sentence_cache_path(&edge_dir, "猫が走る。");
+        cache_recording(cache.path(), &first, b"12345").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        cache_recording(&edge_dir, &second, b"678901").unwrap();
+        assert_eq!(cache_stats(cache.path()), (2, 11));
+        prune_cache_to(cache.path(), 6);
+        assert_eq!(cache_stats(cache.path()), (1, 6));
+        assert!(read_recording(&first).is_none());
+        assert!(read_recording(&second).is_some());
+        clear_cache(cache.path()).unwrap();
+        assert_eq!(cache_stats(cache.path()), (0, 0));
+
+        let cancel = CancelState::new();
+        assert!(!cancel.is_cancelled());
+        cancel.stop();
+        assert!(cancel.is_cancelled());
+        assert!(
+            pronounce(
+                cache.path(),
+                Some("猫"),
+                "ねこ",
+                TtsLayers::JishoOnly,
+                &cancel,
+                || panic!("cancelled playback should not start")
+            )
+            .is_ok()
+        );
     }
 
     #[test]

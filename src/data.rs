@@ -236,19 +236,25 @@ impl Library {
         self.recent.truncate(30);
     }
     pub fn local(&self, query: &str) -> Vec<Word> {
+        static STARTERS: std::sync::LazyLock<Vec<Word>> = std::sync::LazyLock::new(|| {
+            Library::default()
+                .lists
+                .into_iter()
+                .flat_map(|list| list.words)
+                .collect()
+        });
+        static FEATURED: std::sync::LazyLock<Vec<Feature>> = std::sync::LazyLock::new(featured);
         let q = query.trim().to_lowercase();
         if let Some((_, words)) = self.recent.iter().find(|(s, _)| s.to_lowercase() == q) {
             return words.clone();
         }
-        let starters = Library::default();
-        let daily = featured();
         let mut out = Vec::new();
         for word in self
             .lists
             .iter()
-            .chain(&starters.lists)
             .flat_map(|l| &l.words)
-            .chain(daily.iter().map(|f| &f.0))
+            .chain(STARTERS.iter())
+            .chain(FEATURED.iter().map(|f| &f.0))
             .chain(self.recent.iter().flat_map(|r| &r.1))
         {
             if word.matches(&q) && !out.iter().any(|w: &Word| w.same(word)) {

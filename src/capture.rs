@@ -248,12 +248,10 @@ impl Overlay {
                     return Some(Some(self.screen.region(a, b)));
                 }
             }
-            WindowEvent::RedrawRequested => {
-                if self.paint().is_err() {
-                    let active = self.closing.is_none();
-                    self.closing = Some(Instant::now() - Duration::from_secs(1));
-                    return active.then_some(Some(Err(FAILED)));
-                }
+            WindowEvent::RedrawRequested if self.paint().is_err() => {
+                let active = self.closing.is_none();
+                self.closing = Some(Instant::now() - Duration::from_secs(1));
+                return active.then_some(Some(Err(FAILED)));
             }
             _ => {}
         }
@@ -294,8 +292,8 @@ impl Overlay {
         if progress < 1. {
             let scale = (256. - 128. * progress) as u32;
             for (dst, &pixel) in buffer.iter_mut().zip(&self.screen.pixels) {
-                let rb = ((pixel & 0xff00ff) * scale >> 8) & 0xff00ff;
-                let green = ((pixel & 0xff00) * scale >> 8) & 0xff00;
+                let rb = (((pixel & 0xff00ff) * scale) >> 8) & 0xff00ff;
+                let green = (((pixel & 0xff00) * scale) >> 8) & 0xff00;
                 *dst = rb | green;
             }
             self.window.request_redraw();

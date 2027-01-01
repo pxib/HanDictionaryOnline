@@ -38,7 +38,8 @@ fn fetch(level: &str) -> Option<List> {
         "https://raw.githubusercontent.com/lslab/jlpt-word-list/master/src/{}.csv",
         level.to_lowercase()
     );
-    let body = ureq::get(&url)
+    let body = crate::dictionary::http_agent()
+        .get(&url)
         .config()
         .timeout_global(Some(Duration::from_secs(30)))
         .build()

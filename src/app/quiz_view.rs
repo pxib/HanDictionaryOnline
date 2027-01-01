@@ -531,11 +531,13 @@ fn multiple_choice(
                     Some(Icon::Speaker),
                     Primary,
                 );
-                if (play || keyboard && pressed(ui, Key::Space)) && pending.is_none() {
+                if play || keyboard && pressed(ui, Key::Space) {
                     action = Action::Play;
                 }
                 let hint = if q.playback == Playback::Failed {
                     "Audio unavailable. Retry or check TTS layers in Settings."
+                } else if q.playback == Playback::Waiting {
+                    "Space or click to stop"
                 } else {
                     "Space to play or replay"
                 };
@@ -741,6 +743,16 @@ impl App {
                 return;
             }
             Action::Play => {
+                if q.playback == Playback::Waiting {
+                    if let Some(pending) = self.pronunciation.take() {
+                        pending.stop();
+                    }
+                    q.playback = Playback::Idle;
+                    return;
+                }
+                if let Some(pending) = self.pronunciation.take() {
+                    pending.stop();
+                }
                 q.playback = Playback::Waiting;
                 let utterance = if let Some(ex) = &q.exercise {
                     audio::Utterance::Sentence(ex.example.ja.clone())
@@ -750,6 +762,7 @@ impl App {
                         reading: crate::quiz::spoken(&q.word).to_owned(),
                     }
                 };
+                self.audio_cache_stats = None;
                 self.pronunciation = Some(audio::play(
                     self.path.with_file_name("audio-cache"),
                     utterance,

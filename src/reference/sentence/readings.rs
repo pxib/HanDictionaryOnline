@@ -22,7 +22,7 @@ static MODELS: LazyLock<Models> = LazyLock::new(|| {
 
 // Features are computed from the original spelling, so inference never
 // depends on the training corpus's token boundaries or gold POS tags.
-fn features(term: &str, before: &str, after: &str) -> Vec<String> {
+fn features(term: &str, surface: &str, before: &str, after: &str) -> Vec<String> {
     let mut keys = vec![String::new()];
     let mut side = |prefix: char, chars: &mut dyn Iterator<Item = char>| {
         let mut edge = String::new();
@@ -53,8 +53,10 @@ fn features(term: &str, before: &str, after: &str) -> Vec<String> {
         }
         keys.push(format!("{prefix}/{script}"));
     };
-    let left = before.rsplit_once(term).map_or(before, |(_, tail)| tail);
-    let right = after.split_once(term).map_or(after, |(head, _)| head);
+    let left = before.rsplit_once(surface).map_or(before, |(_, tail)| tail);
+    let left = left.rsplit_once(term).map_or(left, |(_, tail)| tail);
+    let right = after.split_once(surface).map_or(after, |(head, _)| head);
+    let right = right.split_once(term).map_or(right, |(head, _)| head);
     side('L', &mut left.chars().rev());
     side('R', &mut right.chars());
     if term == "行っ" {
@@ -75,9 +77,9 @@ fn features(term: &str, before: &str, after: &str) -> Vec<String> {
 }
 
 impl Classifier {
-    fn scores(&self, term: &str, before: &str, after: &str) -> Vec<i32> {
+    fn scores(&self, term: &str, surface: &str, before: &str, after: &str) -> Vec<i32> {
         let mut scores = vec![0; self.labels.len()];
-        for key in features(term, before, after) {
+        for key in features(term, surface, before, after) {
             if let Some(weights) = self.weights.get(&key) {
                 for (score, weight) in scores.iter_mut().zip(weights) {
                     *score += i32::from(*weight);
@@ -97,7 +99,7 @@ pub(crate) struct Advice {
 
 pub(crate) fn action_support(before: &str) -> u8 {
     let model = &MODELS["行っ"];
-    let scores = model.scores("行っ", before, "");
+    let scores = model.scores("行っ", "行っ", before, "");
     let action = model.labels.iter().position(|s| s == "おこなう").unwrap();
     let diff = scores[1 - action] - scores[action];
     (100. / (1. + (diff as f32 / 1000.).exp())).round() as u8
@@ -105,10 +107,33 @@ pub(crate) fn action_support(before: &str) -> u8 {
 
 // Only consider other attested readings of the same spelling. Rebuild the
 // entry so the gloss and sense restrictions follow the selected reading.
-fn alternate(word: &Word, kana: &str) -> Option<Word> {
+fn alternate(word: &Word, kana: &str, before: &str, after: &str) -> Option<Word> {
     let mut entry = find(&word.term, kana, "")?;
-    entry.senses.sort_by_key(|s| s.readings.is_empty());
+    sentence::prioritize_senses(&mut entry, &word.term, kana, before, after);
     entry.as_word(&word.term, kana)
+}
+
+fn pos_compatible(word: &Word, before: &str, after: &str) -> bool {
+    let standalone = word
+        .pos
+        .iter()
+        .any(|p| !matches!(p.as_str(), "ctr" | "pref" | "n-pref" | "suf" | "n-suf"));
+    if standalone {
+        return true;
+    }
+    let has = |tags: &[&str]| word.pos.iter().any(|p| tags.contains(&p.as_str()));
+    if has(&["ctr"]) && !before.ends_with(context::numeral) {
+        return false;
+    }
+    if has(&["pref", "n-pref"]) && !after.starts_with(|c: char| c.is_kanji() || c.is_katakana()) {
+        return false;
+    }
+    if has(&["suf", "n-suf"])
+        && !before.ends_with(|c: char| c.is_kanji() || c.is_katakana() || context::numeral(c))
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn rank(word: &mut Word, surface: &str, before: &str, after: &str) -> Option<Advice> {
@@ -140,7 +165,7 @@ pub(crate) fn rank(word: &mut Word, surface: &str, before: &str, after: &str) ->
     if surface != word.term && word.inflection.is_none() {
         return None;
     }
-    let scores = model.scores(&word.term, before, after);
+    let scores = model.scores(&word.term, surface, before, after);
     let mut order: Vec<_> = (0..scores.len()).collect();
     order.sort_by_key(|&i| -scores[i]);
     let mut options = Vec::new();
@@ -158,7 +183,7 @@ pub(crate) fn rank(word: &mut Word, surface: &str, before: &str, after: &str) ->
                 .iter()
                 .find(|w| w.term == word.term && w.reading == *kana)
                 .cloned(),
-            None => alternate(word, kana),
+            None => alternate(word, kana, before, after),
         };
         if let Some(alt) = alt {
             options.push(alt);
@@ -176,12 +201,14 @@ pub(crate) fn rank(word: &mut Word, surface: &str, before: &str, after: &str) ->
     // Don't infer a pronunciation from punctuation alone, or flip between
     // two conventional variants of 日本 just because of a following particle.
     let ruled = !hint.is_empty()
-        || word.term == "日本"
+        || counters::preferred(surface, before, after).is_some()
+        || matches!(word.term.as_str(), "日本" | "言う")
         || (!before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric));
     if !ruled
         && model.labels.contains(&word.reading)
         && scores[top] - scores[order[1]] >= 1100
         && options[0].reading == model.labels[top]
+        && pos_compatible(&options[0], before, after)
     {
         std::mem::swap(word, &mut options[0]);
         context::prioritize_gloss(word, before, after);

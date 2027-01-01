@@ -44,7 +44,13 @@ fn matches_answer(
         Skill::Context => [&word.term, &word.reading]
             .iter()
             .any(|s| !s.is_empty() && normalize(s) == normalize(response)),
-        Skill::ContextReading => normalize(&word.reading) == normalize(response),
+        Skill::ContextReading => {
+            let answer = normalize(response);
+            normalize(&word.reading) == answer
+                || links
+                    .reading_for(&ex.example.ja, &word.term)
+                    .is_some_and(|reading| normalize(reading) == answer)
+        }
         Skill::Dictation => links.matches_transcript(&ex.example.ja, response),
         Skill::Reconstruction => normalize(&ex.example.ja) == normalize(&ex.assembled()),
         _ => unreachable!("word and kanji questions use multiple choice"),
@@ -281,7 +287,7 @@ pub(super) fn show(
                         Playback::Failed => "Try again",
                         Playback::Idle => "Play audio",
                     };
-                    if (button(
+                    if button(
                         ui,
                         rect(bar.min, 158., 44.),
                         label,
@@ -293,15 +299,14 @@ pub(super) fn show(
                         },
                     ) || q.pick.is_none()
                         && keyboard
-                        && super::quiz_view::pressed(ui, Key::Space))
-                        && pending.is_none()
+                        && super::quiz_view::pressed(ui, Key::Space)
                     {
                         action = Action::Play;
                     }
                     let hint = if q.playback == Playback::Failed {
                         "Audio unavailable. Retry or skip without grading."
-                    } else if pending.is_some() && q.playback != Playback::Waiting {
-                        "Wait for playback to finish."
+                    } else if q.playback == Playback::Waiting {
+                        "Space or click to stop."
                     } else if q.pick.is_some() {
                         ""
                     } else {
