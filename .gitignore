@@ -2,3 +2,5 @@
 /morphology-data/
 /morph-model.bin
 *.pdb
+__pycache__/
+*.pyc

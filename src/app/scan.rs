@@ -38,13 +38,7 @@ impl Scan {
             self.error = Some("Choose a smaller, nonempty image.");
             return;
         }
-        let gray = GrayImage::from_fn(w as u32, h as u32, |x, y| {
-            // egui stores premultiplied RGBA. Composite transparency on white.
-            let [r, g, b, a] = image.pixels[y as usize * w + x as usize]
-                .to_array()
-                .map(u32::from);
-            image::Luma([((77 * r + 150 * g + 29 * b) / 256 + 255 - a).min(255) as u8])
-        });
+        let gray = ocr::grayscale_from_rgba(w, h, &image.pixels);
         let thumb = image::imageops::thumbnail(&gray, w.min(1280) as u32, h.min(600) as u32);
         self.preview = Some(ctx.load_texture(
             "OCR preview",

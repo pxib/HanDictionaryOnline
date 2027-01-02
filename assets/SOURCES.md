@@ -22,10 +22,13 @@ The separate `reading-model.json.gz` contains compressed logistic regression wei
 
 `ocr-model.bin` contains the weights of a separate 24 × 24 classifier trained from scratch with `tools/train_ocr.py`. The 6,591 labels cover the 6,355 kanji in JIS X 0208, kana, decimal digits, basic Latin letters and selected symbols. The reader uses glyph size and position to identify small kana. A capped bonus based on kanji occurrences in the existing `ja_50k.txt` helps distinguish similar shapes. The handwriting model and personal profiles remain separate.
 
+It is paired with `ocr-latin-model.bin` (757,312 bytes, `OCR1` format), a dedicated 71-class companion classifier trained from scratch for 24 epochs on CPU with `tools/train_ocr_latin.py`. Its labels cover a `'\0'` non-Latin/merged-blob reject class plus ASCII letters, digits and `"'()-/.,`, trained across upright and italic Windows fonts together with Japanese glyph and merged-pair negative samples. Recognition remains fully offline without `reference.bin`, adding ClearType-safe chromatic grayscale for colored links, tiled adaptive thresholding for shaded backgrounds, sidebar-bridge line splitting, `ja_50k.txt` vocabulary rescoring for low-margin Japanese glyphs and deskewed Latin-span refinement.
+
 Training renders isolated glyphs in eight 48 px configurations with Pillow using Noto Sans JP (400 and 750), Noto Serif JP (500), BIZ UD Gothic, BIZ UD Mincho, Meiryo, Yu Mincho and MS Gothic. The training script calls `tools/render_ocr.ps1` through Windows PowerShell to render eight additional configurations with WPF using regular and bold Meiryo at 12, 14, 16 and 19 px. Augmentations vary scale, position, contrast, downsampling, stroke thickness and shadow. No font files are bundled. Training requires these local fonts, Windows PowerShell with WPF, Python, Pillow, NumPy and PyTorch. The included weights were trained for 22 epochs on CPU with Python 3.14, Pillow 12.3 and PyTorch 2.14.
 
 ```powershell
 python tools/train_ocr.py
+py -3 tools/train_ocr_latin.py
 python tools/train_ocr.py --fixtures
 cargo test --release --locked ocr::tests::benchmark -- --ignored --nocapture
 ```

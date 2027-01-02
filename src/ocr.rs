@@ -2,7 +2,7 @@
 //! The classifier sees the original antialiased ink, always upright.
 use crate::classifier::Classifier;
 use image::{GrayImage, imageops};
-use std::{ops::Range, sync::LazyLock};
+use std::{collections::HashSet, ops::Range, sync::LazyLock};
 
 static PRINT: LazyLock<Classifier> = LazyLock::new(|| {
     #[repr(align(4))]
@@ -11,6 +11,18 @@ static PRINT: LazyLock<Classifier> = LazyLock::new(|| {
     static BYTES: Aligned<{ DATA.len() }> = Aligned(*include_bytes!("../assets/ocr-model.bin"));
     assert!(BYTES.0.starts_with(b"OCR1"));
     Classifier::load(&BYTES.0[4..], false)
+});
+
+static LATIN: LazyLock<Classifier> = LazyLock::new(|| {
+    #[repr(align(4))]
+    struct Aligned<const N: usize>([u8; N]);
+    const DATA: &[u8] = include_bytes!("../assets/ocr-latin-model.bin");
+    static BYTES: Aligned<{ DATA.len() }> =
+        Aligned(*include_bytes!("../assets/ocr-latin-model.bin"));
+    assert!(BYTES.0.starts_with(b"OCR1"));
+    let model = Classifier::load(&BYTES.0[4..], false);
+    assert_eq!(model.labels[0], '\0');
+    model
 });
 
 #[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
@@ -128,6 +140,52 @@ pub const MAX_PIXELS: usize = 16_777_216;
 const EMPTY: &str = "No clear text found. Try a closer crop with stronger contrast.";
 const LARGE: &str = "Too much text. Select a smaller area.";
 
+fn chromatic_grayscale(width: u32, height: u32, rgb_at: impl Fn(usize, usize) -> [u8; 3]) -> GrayImage {
+    let (w, h) = (width as usize, height as usize);
+    let mut sum = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b] = rgb_at(x, y);
+            sum += (77 * u64::from(r) + 150 * u64::from(g) + 29 * u64::from(b)) / 256;
+        }
+    }
+    let count = (w * h).max(1) as u64;
+    let light_bg = sum >= count * 128;
+    GrayImage::from_fn(width, height, |x, y| {
+        let [r, g, b] = rgb_at(x as usize, y as usize);
+        let l = ((77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) / 256) as u8;
+        // Leave pale ClearType antialiasing fringes at exact luma. Only boost
+        // solid saturated interior ink (e.g. blue/red links).
+        let v = if light_bg && l < 165 {
+            ((u16::from(l) + u16::from(r.min(g).min(b))) / 2) as u8
+        } else if !light_bg && l > 90 {
+            ((u16::from(l) + u16::from(r.max(g).max(b))) / 2) as u8
+        } else {
+            l
+        };
+        image::Luma([v])
+    })
+}
+
+pub fn grayscale_from_rgba(width: usize, height: usize, pixels: &[egui::Color32]) -> GrayImage {
+    chromatic_grayscale(width as u32, height as u32, |x, y| {
+        // egui stores premultiplied RGBA. Composite transparency on white.
+        let [r, g, b, a] = pixels[y * width + x].to_array().map(u32::from);
+        [
+            (r + 255 - a).min(255) as u8,
+            (g + 255 - a).min(255) as u8,
+            (b + 255 - a).min(255) as u8,
+        ]
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn grayscale_from_rgb(img: &image::RgbImage) -> GrayImage {
+    chromatic_grayscale(img.width(), img.height(), |x, y| {
+        img.get_pixel(x as u32, y as u32).0
+    })
+}
+
 // Otsu's threshold separates paper and ink. Use the larger population
 // as paper, mapping both light and dark themes to light ink on black.
 fn foreground(gray: &GrayImage) -> Result<GrayImage, &'static str> {
@@ -159,8 +217,86 @@ fn foreground(gray: &GrayImage) -> Result<GrayImage, &'static str> {
         }
     }
     let (paper, ink) = levels.ok_or(EMPTY)?;
-    if (paper - ink).abs() < 24. {
+    let global_span = (paper - ink).abs();
+    if global_span < 24. {
         return Err(EMPTY);
+    }
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w >= 96 && h >= 48 {
+        const TILE: usize = 32;
+        let nx = w.div_ceil(TILE);
+        let ny = h.div_ceil(TILE);
+        let light_paper = paper > ink;
+        let mut tiles = vec![paper; nx * ny];
+        let raw = gray.as_raw();
+        for ty in 0..ny {
+            let y0 = ty * TILE;
+            let y1 = (y0 + TILE).min(h);
+            for tx in 0..nx {
+                let x0 = tx * TILE;
+                let x1 = (x0 + TILE).min(w);
+                let mut th = [0u32; 256];
+                let mut count = 0u32;
+                for y in y0..y1 {
+                    for &v in &raw[y * w + x0..y * w + x1] {
+                        th[v as usize] += 1;
+                        count += 1;
+                    }
+                }
+                let target = if light_paper {
+                    count.saturating_mul(85) / 100
+                } else {
+                    count.saturating_mul(15) / 100
+                };
+                let mut acc = 0u32;
+                let mut bg = paper;
+                for (val, &c) in th.iter().enumerate() {
+                    acc += c;
+                    if acc >= target.max(1) {
+                        bg = val as f64;
+                        break;
+                    }
+                }
+                let lo = th.iter().position(|&c| c > 0).unwrap_or(0) as f64;
+                let hi = th.iter().rposition(|&c| c > 0).unwrap_or(0) as f64;
+                if hi - lo < 24. && (bg - ink).abs() < 24. {
+                    bg = paper;
+                }
+                tiles[ty * nx + tx] = bg;
+            }
+        }
+        let mut sorted = tiles.clone();
+        sorted.sort_by(f64::total_cmp);
+        let p10 = sorted[sorted.len() / 10];
+        let p90 = sorted[sorted.len() * 9 / 10];
+        if p90 - p10 >= 16.0 {
+            let sign = if ink < paper { -1.0 } else { 1.0 };
+            let min_denom = global_span.max(24.0);
+            let mut mask = gray.clone();
+            let dst = mask.as_mut();
+            for y in 0..h {
+                let gy = ((y as f64 + 0.5) / TILE as f64 - 0.5).clamp(0.0, (ny - 1) as f64);
+                let ty0 = gy.floor() as usize;
+                let ty1 = (ty0 + 1).min(ny - 1);
+                let fy = gy - ty0 as f64;
+                for x in 0..w {
+                    let gx = ((x as f64 + 0.5) / TILE as f64 - 0.5).clamp(0.0, (nx - 1) as f64);
+                    let tx0 = gx.floor() as usize;
+                    let tx1 = (tx0 + 1).min(nx - 1);
+                    let fx = gx - tx0 as f64;
+                    let top = tiles[ty0 * nx + tx0] * (1.0 - fx) + tiles[ty0 * nx + tx1] * fx;
+                    let bot = tiles[ty1 * nx + tx0] * (1.0 - fx) + tiles[ty1 * nx + tx1] * fx;
+                    let local_paper = top * (1.0 - fy) + bot * fy;
+                    let mut denom = ink - local_paper;
+                    if denom.abs() < min_denom || denom * sign <= 0.0 {
+                        denom = sign * min_denom;
+                    }
+                    let v = f64::from(raw[y * w + x]);
+                    dst[y * w + x] = ((v - local_paper) * 225. / denom).clamp(0., 255.) as u8;
+                }
+            }
+            return Ok(mask);
+        }
     }
     let mut mask = gray.clone();
     let lut: [u8; 256] = std::array::from_fn(|i| ((i as f64 - paper) * 225. / (ink - paper)) as u8);
@@ -252,6 +388,34 @@ struct Cell {
     along: Span,
     across: Span,
     ch: char,
+    margin: f32,
+    top: [(char, f32); 3],
+}
+
+impl Cell {
+    fn synthetic(along: Span, across: Span, ch: char) -> Self {
+        Self {
+            along,
+            across,
+            ch,
+            margin: 10.0,
+            top: [(ch, 10.0), (' ', 0.0), (' ', 0.0)],
+        }
+    }
+}
+
+struct Prediction {
+    top: [(char, f32); 3],
+}
+
+impl Prediction {
+    fn ch(&self) -> char {
+        self.top[0].0
+    }
+
+    fn margin(&self) -> f32 {
+        self.top[0].1 - self.top[1].1
+    }
 }
 
 // The print model has no ASCII square brackets. Look for a matched pair
@@ -289,11 +453,7 @@ fn reference_layout(
                 && (top + across.len() / 4..across.end - across.len() / 4).all(|y| !ink(x, y))
         };
         if spine(left) && arm(right) {
-            opening = Some(Cell {
-                along,
-                across,
-                ch: '[',
-            });
+            opening = Some(Cell::synthetic(along, across, '['));
         } else if spine(right) && arm(left)
             && let Some(start) = opening.take()
             && top.abs_diff(start.across.start) <= 1
@@ -305,11 +465,7 @@ fn reference_layout(
             && tight(&(start.along.end..left)).end < across.end
         {
             brackets.push(start);
-            brackets.push(Cell {
-                along,
-                across,
-                ch: ']',
-            });
+            brackets.push(Cell::synthetic(along, across, ']'));
         }
     }
     if brackets.is_empty() {
@@ -341,7 +497,10 @@ fn shape_cost(ch: char, width: f32, height: f32) -> f32 {
         'ー' | '一' => (0.9, 0.13),
         '「' | '」' | '『' | '』' => (0.37, 0.74),
         '（' | '）' | '【' | '】' => (0.33, 1.0),
-        '“' | '”' => (0.35, 0.32),
+        '(' | ')' => (0.30, 0.95),
+        '"' | '“' | '”' => (0.35, 0.32),
+        '\'' => (0.18, 0.32),
+        '.' | ',' => (0.18, 0.22),
         '！' | '：' | '1' | 'I' | 'l' | 'i' => (0.22, 0.78),
         '卜' | 'ト' => (0.55, 0.85),
         '亅' | 'J' => (0.35, 0.78),
@@ -422,7 +581,7 @@ fn split_runs(
         if run.len() > 2 * inset
             && (wide
                 || short_pair
-                || (adjacent && run.len() * 10 >= em * 9)
+                || (adjacent && run.len() * 10 >= em * 7)
                 || (!vertical && space && run.len() * 2 > em))
         {
             let mid = run.start + run.len() / 2;
@@ -430,11 +589,25 @@ fn split_runs(
                 .map(|j| (j, bridge(j)))
                 .min_by_key(|&(j, ink)| ink + j.abs_diff(mid) * 3)
                 .unwrap();
-            if wide || ink == 0 || ((space || run.len() * 10 >= em * 9) && ink < usize::from(EDGE))
+            if wide
+                || ink == 0
+                || ((space || run.len() * 10 >= em * 7) && ink < usize::from(EDGE))
             {
-                parts.push(run.start..cut);
-                parts.push(cut..run.end);
-                continue;
+                let mut rows = line
+                    .clone()
+                    .filter(|&y| run.clone().any(|x| mask.as_raw()[y * stride + x] >= EDGE));
+                let pct = !vertical
+                    && !wide
+                    && run.len() * 10 < em * 9
+                    && rows.next().is_some_and(|y0| {
+                        let y1 = rows.next_back().unwrap_or(y0) + 1;
+                        classify(mask, run.clone(), y0..y1).ch() == '％'
+                    });
+                if !pct {
+                    parts.push(run.start..cut);
+                    parts.push(cut..run.end);
+                    continue;
+                }
             }
         }
         parts.push(run.clone());
@@ -502,18 +675,23 @@ fn cells(
             if candidates > 2500 {
                 return Err(LARGE);
             }
-            let (mut ch, margin) = classify(mask, x.clone(), y.clone());
+            let pred = classify(mask, x.clone(), y.clone());
+            let mut ch = pred.ch();
+            let margin = pred.margin();
             let prev = path[start].2.as_ref();
             if !vertical {
                 let after_letter = prev
                     .is_some_and(|p| p.ch.is_ascii_alphabetic() && x.start - p.along.end <= em / 4);
+                let space_left = start == 0 || x.start.saturating_sub(parts[start - 1].end) >= em / 4;
+                let space_right = end == parts.len() || parts[end].start.saturating_sub(x.end) >= em / 4;
                 ch = match ch {
                     '丿' | '／'
-                        if after_letter
-                            && y.len() * 5 >= em * 4
+                        if y.len() * 5 >= em * 4
                             && x.len() * 2 <= em
-                            && end < parts.len()
-                            && parts[end].start - x.end <= em / 4 =>
+                            && ((after_letter
+                                && end < parts.len()
+                                && parts[end].start - x.end <= em / 4)
+                                || (space_left && space_right)) =>
                     {
                         '/'
                     }
@@ -529,10 +707,14 @@ fn cells(
                     _ => ch,
                 };
             }
+            let geometry =
+                shape_cost(ch, x.len() as f32 / em as f32, y.len() as f32 / em as f32);
             // Aligned Latin letters can otherwise merge into a plausible kanji.
-            // Require separate ink or strong evidence for a touching pair.
+            // Require separate ink or strong evidence for a touching pair, and
+            // veto pairs rejected by the dedicated Latin classifier or whose
+            // combined box strongly reads as a single kanji (e.g. 川 -> NI).
             let separated = start == 0 || parts[start - 1].end < along.start;
-            let latin = (separated || margin >= 3.)
+            let mut latin = (separated || margin >= 3.)
                 && !vertical
                 && (end == start + 1 || (margin >= 6. && gap == 0))
                 && ch.is_ascii_alphabetic()
@@ -543,15 +725,56 @@ fn cells(
                         && (p.across.end.abs_diff(y.end) <= em / 8
                             || p.across.start.abs_diff(y.start) <= em / 8)
                 });
+            if latin
+                && (ch.is_ascii_uppercase() || matches!(ch, 'l' | 'i'))
+                && prev.is_some_and(|p| p.ch.is_ascii_uppercase() || p.ch == '亅')
+            {
+                let p = prev.unwrap();
+                let lp = classify_latin(mask, x.clone(), y.clone());
+                let pp = classify_latin(mask, p.along.clone(), p.across.clone());
+                if lp.ch == '\0'
+                    || lp.score - lp.reject_score < 1.5
+                    || pp.ch == '\0'
+                    || pp.score - pp.reject_score < 1.5
+                {
+                    latin = false;
+                } else {
+                    let prev_prev = path[path[start].1].2.as_ref();
+                    let isolated_left = prev_prev.is_none_or(|pp_cell| {
+                        !pp_cell.ch.is_ascii_alphabetic()
+                            || p.along.start.saturating_sub(pp_cell.along.end) > em / 3
+                    });
+                    let mx = p.along.start..x.end;
+                    let my = p.across.start.min(y.start)..p.across.end.max(y.end);
+                    if isolated_left && mx.len() * 10 <= em * 11 {
+                        let merged = classify(mask, mx, my);
+                        if matches!(merged.ch(), '一'..='龯') && merged.margin() >= 4.0 {
+                            latin = false;
+                        }
+                    }
+                }
+            }
             // An opening bracket leaves space on the left of its square,
-            // and a closing bracket on the right.
-            let bracket = !vertical
+            // and a closing bracket on the right. Also allow smaller inline
+            // parentheses when they sit cleanly against their neighbor.
+            let space_before = start == 0 || (along.start - parts[start - 1].end) * 2 >= em;
+            let space_after = end == parts.len() || (parts[end].start - along.end) * 2 >= em;
+            let inline_paren = !vertical
+                && width * 2 <= em
+                && y.len() * 2 >= em
+                && margin >= 4.0
+                && ((ch == '）'
+                    && (end == parts.len()
+                        || parts[end].start.saturating_sub(along.end) >= em / 4))
+                    || (ch == '（'
+                        && (start == 0
+                            || along.start.saturating_sub(parts[start - 1].end) >= em / 4)));
+            let bracket = (!vertical
                 && width * 2 <= em
                 && y.len() * 3 >= em * 2
-                && ((matches!(ch, '」' | '』' | '）' | '】')
-                    && (end == parts.len() || (parts[end].start - along.end) * 2 >= em))
-                    || (matches!(ch, '「' | '『' | '（' | '【')
-                        && (start == 0 || (along.start - parts[start - 1].end) * 2 >= em)));
+                && ((matches!(ch, '」' | '』' | '）' | '】') && space_after)
+                    || (matches!(ch, '「' | '『' | '（' | '【') && space_before)))
+                || inline_paren;
             // Consecutive half-width digits often fit one kanji square.
             // Reward them only when their top and bottom edges align.
             let number = !vertical
@@ -600,8 +823,6 @@ fn cells(
                 let aligned = prev.is_some_and(|prev| prev.across == *y);
                 path[start].0 + if aligned { -0.08 } else { 0.015 }
             } else {
-                let geometry =
-                    shape_cost(ch, x.len() as f32 / em as f32, y.len() as f32 / em as f32);
                 path[start].0
                     + 0.055
                     + geometry
@@ -609,7 +830,19 @@ fn cells(
                     + 1.3 * (gap as f32 / em as f32).powi(2)
             };
             if cost < best.0 {
-                best = (cost, start, Some(Cell { along, across, ch }))
+                let mut top = pred.top;
+                top[0].0 = ch;
+                best = (
+                    cost,
+                    start,
+                    Some(Cell {
+                        along,
+                        across,
+                        ch,
+                        margin,
+                        top,
+                    }),
+                )
             }
             if low_dot && separated {
                 break;
@@ -629,14 +862,424 @@ fn cells(
     }
     result.reverse();
     if !vertical {
-        latin_case(&mut result);
+        latin_case(&mut result, line.len());
+        refine_latin_spans(&mut result, line, mask);
     }
+    rescore_with_vocab(&mut result);
     Ok(result)
 }
 
+struct LatinPred {
+    ch: char,
+    score: f32,
+    reject_score: f32,
+    margin: f32,
+}
+
+fn rasterize(mask: &GrayImage, x: Span, y: Span) -> [f32; 576] {
+    let crop = imageops::crop_imm(
+        mask,
+        x.start as u32,
+        y.start as u32,
+        x.len() as u32,
+        y.len() as u32,
+    );
+    let side = x.len().max(y.len());
+    let dim = |d: usize| ((d * 21 + side / 2) / side).max(1) as u32;
+    let (w, h) = (dim(x.len()), dim(y.len()));
+    let glyph = imageops::resize(&*crop, w, h, imageops::FilterType::Triangle);
+    let mut raster = [0.; 576];
+    for (i, j, p) in glyph.enumerate_pixels() {
+        raster[((j + (25 - h) / 2) * 24 + i + (25 - w) / 2) as usize] = f32::from(p[0]) / 255.;
+    }
+    raster
+}
+
+fn classify_latin(mask: &GrayImage, x: Span, y: Span) -> LatinPred {
+    let raster = rasterize(mask, x, y);
+    let (logits, _) = LATIN.infer(&raster);
+    let reject_score = logits[0];
+    let mut top = [(' ', f32::NEG_INFINITY); 2];
+    for (&ch, &score) in LATIN.labels.iter().zip(logits.iter()) {
+        if score > top[0].1 {
+            top[1] = top[0];
+            top[0] = (ch, score);
+        } else if score > top[1].1 {
+            top[1] = (ch, score);
+        }
+    }
+    LatinPred {
+        ch: top[0].0,
+        score: top[0].1,
+        reject_score,
+        margin: top[0].1 - top[1].1,
+    }
+}
+
+fn deskew_crop(mask: &GrayImage, along: Span, band: Span, shear: f32) -> GrayImage {
+    let src_w = mask.width() as usize;
+    let src_h = mask.height() as usize;
+    let band_h = band.len();
+    let pad = if shear.abs() > 0.0 {
+        ((band_h as f32 * shear.abs()).ceil() as usize) + 2
+    } else {
+        0
+    };
+    let out_w = along.len() + 2 * pad;
+    let out_h = band_h;
+    let y_mid = (out_h as f32 - 1.0) * 0.5;
+    let raw = mask.as_raw();
+    GrayImage::from_fn(out_w as u32, out_h as u32, |dx, dy| {
+        let sy = band.start + dy as usize;
+        if sy >= src_h {
+            return image::Luma([0]);
+        }
+        // Pull the top of forward-leaning italic strokes left to upright.
+        let sx = (along.start as f32) + (dx as f32 - pad as f32) - (dy as f32 - y_mid) * shear;
+        let x0 = sx.floor() as isize;
+        let fx = sx - x0 as f32;
+        let sample = |ix: isize| -> f32 {
+            if ix >= 0 && (ix as usize) < src_w {
+                f32::from(raw[sy * src_w + ix as usize])
+            } else {
+                0.0
+            }
+        };
+        let v = sample(x0) * (1.0 - fx) + sample(x0 + 1) * fx;
+        image::Luma([v.clamp(0.0, 255.0) as u8])
+    })
+}
+
+fn decode_latin_crop(
+    crop: &GrayImage,
+    em: usize,
+    base_x: usize,
+    base_y: usize,
+    pad: usize,
+) -> Option<(Vec<Cell>, f32)> {
+    let w = crop.width() as usize;
+    let h = crop.height() as usize;
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let raw = crop.as_raw();
+    let profile: Vec<usize> = (0..w)
+        .map(|x| (0..h).filter(|&y| raw[y * w + x] >= EDGE).count())
+        .collect();
+    let tight = |span: &Span| -> Option<Span> {
+        let mut rows = (0..h).filter(|&y| span.clone().any(|x| raw[y * w + x] >= EDGE));
+        let start = rows.next()?;
+        Some(start..rows.next_back().unwrap_or(start) + 1)
+    };
+    let bridge = |cut: usize| -> usize {
+        (0..h)
+            .map(|y| {
+                raw[y * w + cut]
+                    .min(raw[y * w + cut - 1])
+                    .saturating_sub(EDGE / 2) as usize
+            })
+            .sum()
+    };
+    let inset = (em / 6).max(1);
+    let mut parts: Vec<Span> = Vec::new();
+    let mut queue = runs(&profile);
+    let mut idx = 0;
+    while idx < queue.len() {
+        let run = queue[idx].clone();
+        idx += 1;
+        let Some(across) = tight(&run) else {
+            continue;
+        };
+        let lowercase_h = across.len() * 4 <= em * 3;
+        let max_w = if lowercase_h {
+            em * 62 / 100
+        } else {
+            em * 75 / 100
+        };
+        if run.len() > max_w && run.len() > 2 * inset {
+            let mid = run.start + run.len() / 2;
+            let (cut, _) = (run.start + inset..=run.end - inset)
+                .map(|j| (j, bridge(j)))
+                .min_by_key(|&(j, ink)| ink + j.abs_diff(mid) * 2)
+                .unwrap();
+            queue.insert(idx, cut..run.end);
+            queue.insert(idx, run.start..cut);
+        } else {
+            parts.push(run);
+        }
+    }
+    if parts.is_empty() || parts.len() > 256 {
+        return None;
+    }
+    let mut path = vec![(f32::INFINITY, 0usize, 0.0f32, None::<Cell>); parts.len() + 1];
+    path[0] = (0.0, 0, 0.0, None);
+    for end in 1..=parts.len() {
+        for start in (end.saturating_sub(3)..end).rev() {
+            let along = parts[start].start..parts[end - 1].end;
+            if start + 1 != end && along.len() * 10 > em * 11 {
+                break;
+            }
+            let Some(across) = tight(&along) else {
+                continue;
+            };
+            let pred = classify_latin(crop, along.clone(), across.clone());
+            let adv = pred.score - pred.reject_score;
+            if pred.ch == '\0' || adv <= 0.0 {
+                continue;
+            }
+            let geometry = shape_cost(
+                pred.ch,
+                along.len() as f32 / em as f32,
+                across.len() as f32 / em as f32,
+            );
+            let weak_penalty = (1.0 - adv).max(0.0) * 0.35;
+            let cost = path[start].0
+                + 0.08
+                + geometry
+                + weak_penalty
+                - 0.04 * adv.min(8.0)
+                + (0.18 - 0.02 * pred.margin).max(0.0);
+            if path[start].0.is_finite() && cost < path[end].0 {
+                let mapped_x = (base_x + along.start).saturating_sub(pad)
+                    ..(base_x + along.end).saturating_sub(pad);
+                let mapped_y = (base_y + across.start)..(base_y + across.end);
+                path[end] = (
+                    cost,
+                    start,
+                    path[start].2 + adv,
+                    Some(Cell::synthetic(mapped_x, mapped_y, pred.ch)),
+                );
+            }
+        }
+    }
+    if !path[parts.len()].0.is_finite() {
+        return None;
+    }
+    let total_adv = path[parts.len()].2;
+    let mut cells = Vec::new();
+    let mut end = parts.len();
+    while end > 0 {
+        let start = path[end].1;
+        cells.push(path[end].3.take()?);
+        end = start;
+    }
+    cells.reverse();
+    latin_case(&mut cells, em);
+    let avg_adv = total_adv / cells.len() as f32;
+    Some((cells, avg_adv))
+}
+
+fn is_jp_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '「' | '」' | '『' | '』' | '、' | '。' | '・' | '[' | ']' | '【' | '】'
+    )
+}
+
+fn is_latin_or_punct(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '"' | '\'' | '(' | ')' | '-' | '/' | '.' | ',')
+}
+
+fn refine_latin_spans(cells: &mut Vec<Cell>, band: &Span, mask: &GrayImage) {
+    let em = band.len();
+    if cells.len() < 2 || em < 6 {
+        return;
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < cells.len() {
+        if !cells[i].ch.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let mut start = i;
+        while start > 0 {
+            let prev = &cells[start - 1];
+            let gap = cells[start].along.start.saturating_sub(prev.along.end);
+            if gap > em || is_jp_delimiter(prev.ch) {
+                break;
+            }
+            if matches!(prev.ch, '（' | '）') && prev.margin >= 3.5 {
+                break;
+            }
+            let sandwiched = start >= 2
+                && cells[start - 2].ch.is_ascii_alphabetic()
+                && !is_jp_delimiter(cells[start - 2].ch);
+            if is_latin_or_punct(prev.ch) || prev.margin < 5.0 || sandwiched {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = i + 1;
+        while end < cells.len() {
+            let next = &cells[end];
+            let gap = next.along.start.saturating_sub(cells[end - 1].along.end);
+            if gap > em || is_jp_delimiter(next.ch) {
+                break;
+            }
+            if matches!(next.ch, '（' | '）') && next.margin >= 3.5 {
+                break;
+            }
+            let sandwiched = end + 1 < cells.len()
+                && cells[end + 1].ch.is_ascii_alphabetic()
+                && !is_jp_delimiter(cells[end + 1].ch);
+            if is_latin_or_punct(next.ch) || next.margin < 5.0 || sandwiched {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        // Trim any trailing/leading high-confidence Japanese delimiters or parens.
+        while start < end
+            && (is_jp_delimiter(cells[start].ch)
+                || (matches!(cells[start].ch, '（' | '）') && cells[start].margin >= 3.5))
+        {
+            start += 1;
+        }
+        while end > start
+            && (is_jp_delimiter(cells[end - 1].ch)
+                || (matches!(cells[end - 1].ch, '（' | '）') && cells[end - 1].margin >= 3.5))
+        {
+            end -= 1;
+        }
+        i = end.max(i + 1);
+        if end <= start {
+            continue;
+        }
+        let slice = &cells[start..end];
+        let span_width = slice.last().unwrap().along.end - slice.first().unwrap().along.start;
+        if span_width < em * 3 / 2 {
+            continue;
+        }
+        let has_ascii_letter = slice.iter().any(|c| c.ch.is_ascii_alphabetic());
+        if !has_ascii_letter {
+            continue;
+        }
+        let has_corrupted = slice
+            .iter()
+            .any(|c| !is_latin_or_punct(c.ch) || matches!(c.ch, '“' | '”' | '…'));
+        let latin_count = slice.iter().filter(|c| c.ch.is_ascii_alphabetic()).count();
+        let has_suspect_latin = latin_count >= 4
+            && slice.iter().any(|c| {
+                c.margin < 2.8
+                    || (c.ch.is_ascii_lowercase() && c.along.len() * 10 > em * 6)
+            });
+        if has_corrupted || has_suspect_latin {
+            spans.push((start, end));
+        }
+    }
+
+    for (start, end) in spans.into_iter().rev() {
+        let x0 = cells[start].along.start;
+        let x1 = cells[end - 1].along.end;
+        let span_w = x1 - x0;
+        let pad_d = ((band.len() as f32 * 0.22).ceil() as usize) + 2;
+        let upright_crop = deskew_crop(mask, x0..x1, band.clone(), 0.0);
+        let deskew_crop_img = deskew_crop(mask, x0..x1, band.clone(), 0.22);
+        let up = decode_latin_crop(&upright_crop, em, x0, band.start, 0);
+        let mut dk = decode_latin_crop(&deskew_crop_img, em, x0, band.start, pad_d);
+        if up.is_none() && dk.is_none() {
+            let pad_d2 = ((band.len() as f32 * 0.28).ceil() as usize) + 2;
+            let dk_img2 = deskew_crop(mask, x0..x1, band.clone(), 0.28);
+            dk = decode_latin_crop(&dk_img2, em, x0, band.start, pad_d2);
+        }
+        let chosen = match (up, dk) {
+            (Some(u), Some(d)) if d.1 > u.1 + 0.5 => Some(d),
+            (Some(u), _) => Some(u),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
+        let Some((decoded, avg_adv)) = chosen else {
+            continue;
+        };
+        let max_len = span_w / (em / 6).max(2) + 2;
+        if avg_adv >= 2.5 && decoded.len() >= 2 && decoded.len() <= max_len {
+            cells.splice(start..end, decoded);
+        }
+    }
+}
+
+static VOCAB: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    include_str!("../assets/ja_50k.txt")
+        .lines()
+        .filter_map(|line| {
+            let (word, _) = line.rsplit_once(' ')?;
+            let len = word.chars().count();
+            ((2..=6).contains(&len) && word.chars().any(|c| matches!(c, '一'..='龯' | 'ァ'..='ヺ')))
+                .then_some(word)
+        })
+        .collect()
+});
+
+fn is_japanese_glyph(ch: char) -> bool {
+    matches!(ch, 'ぁ'..='ヿ' | '一'..='龯' | '々')
+}
+
+fn rescore_with_vocab(cells: &mut [Cell]) {
+    if cells.len() < 2 {
+        return;
+    }
+    let support = |chars: &[char], idx: usize, candidate: char| -> f32 {
+        let mut best = 0.0f32;
+        let mut buf = String::with_capacity(16);
+        for len in 2..=4usize {
+            let bonus = match len {
+                2 => 2.0,
+                3 => 3.0,
+                _ => 3.5,
+            };
+            let start_min = idx.saturating_sub(len - 1);
+            let start_max = idx.min(chars.len().saturating_sub(len));
+            for start in start_min..=start_max {
+                if start + len > chars.len() {
+                    continue;
+                }
+                buf.clear();
+                for (pos, &orig) in chars[start..start + len].iter().enumerate() {
+                    buf.push(if start + pos == idx { candidate } else { orig });
+                }
+                if VOCAB.contains(buf.as_str()) {
+                    best = best.max(bonus);
+                }
+            }
+        }
+        best
+    };
+    let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
+    let mut updates = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if cell.margin >= 3.5 || !is_japanese_glyph(cell.ch) {
+            continue;
+        }
+        let base_score = cell.top[0].1;
+        let base_support = support(&chars, i, cell.ch);
+        if base_support >= 3.0 {
+            continue;
+        }
+        let mut chosen = (cell.ch, base_score + base_support);
+        for &(cand, score) in &cell.top[1..] {
+            if cand == cell.ch || !is_japanese_glyph(cand) || base_score - score > 3.5 {
+                continue;
+            }
+            let cand_support = support(&chars, i, cand);
+            if cand_support > base_support && score + cand_support > chosen.1 + 0.5 {
+                chosen = (cand, score + cand_support);
+            }
+        }
+        if chosen.0 != cell.ch {
+            updates.push((i, chosen.0));
+        }
+    }
+    for (i, ch) in updates {
+        cells[i].ch = ch;
+    }
+}
+
 // Resizing erases the difference between e.g. S and s. Recover it only
-// where a word has clear evidence for both cap height and x-height.
-fn latin_case(cells: &mut [Cell]) {
+// where a word has clear evidence for both cap height and x-height, or
+// where every letter sits strictly at x-height alongside lowercase anchors.
+fn latin_case(cells: &mut [Cell], em: usize) {
     for word in cells.chunk_by_mut(|a, b| {
         a.ch.is_ascii_alphabetic()
             && b.ch.is_ascii_alphabetic()
@@ -668,7 +1311,18 @@ fn latin_case(cells: &mut [Cell]) {
             continue;
         };
         let tall = word.iter().map(height).max().unwrap();
-        if short * 6 > tall * 5 || short * 2 < tall {
+        if short * 6 > tall * 5 {
+            let tol = (short / 8).max(1);
+            if em > 0 && tall * 10 <= em * 6 && tall <= short + tol {
+                for c in word {
+                    if "COSVXZ".contains(c.ch.to_ascii_uppercase()) && height(c) <= short + tol {
+                        c.ch = c.ch.to_ascii_lowercase();
+                    }
+                }
+            }
+            continue;
+        }
+        if short * 2 < tall {
             continue;
         }
         for c in word {
@@ -683,38 +1337,37 @@ fn latin_case(cells: &mut [Cell]) {
     }
 }
 
-fn classify(mask: &GrayImage, x: Span, y: Span) -> (char, f32) {
-    let crop = imageops::crop_imm(
-        mask,
-        x.start as u32,
-        y.start as u32,
-        x.len() as u32,
-        y.len() as u32,
-    );
-    let side = x.len().max(y.len());
-    let dim = |d: usize| ((d * 21 + side / 2) / side).max(1) as u32;
-    let (w, h) = (dim(x.len()), dim(y.len()));
-    let glyph = imageops::resize(&*crop, w, h, imageops::FilterType::Triangle);
-    let mut raster = [0.; 576];
-    for (i, j, p) in glyph.enumerate_pixels() {
-        raster[((j + (25 - h) / 2) * 24 + i + (25 - w) / 2) as usize] = f32::from(p[0]) / 255.;
-    }
+fn classify(mask: &GrayImage, x: Span, y: Span) -> Prediction {
+    let raster = rasterize(mask, x.clone(), y.clone());
     let (logits, _) = PRINT.infer(&raster);
-    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    let mut winner = ' ';
+    let mut top = [(' ', f32::NEG_INFINITY); 3];
     for ((&ch, score), &bonus) in PRINT.labels.iter().zip(logits).zip(PRIOR.iter()) {
         let score = score + bonus;
-        if score > first {
-            second = first;
-            first = score;
-            winner = ch;
-        } else if score > second {
-            second = score
+        if score > top[0].1 {
+            top[2] = top[1];
+            top[1] = top[0];
+            top[0] = (ch, score);
+        } else if score > top[1].1 {
+            top[2] = top[1];
+            top[1] = (ch, score);
+        } else if score > top[2].1 {
+            top[2] = (ch, score);
         }
     }
+    let promote = |top: &mut [(char, f32); 3], target: char| {
+        if let Some(pos) = top.iter().position(|&(c, _)| c == target) {
+            if pos > 0 {
+                let score = top[0].1;
+                top.swap(0, pos);
+                top[0].1 = score;
+            }
+        } else {
+            top[0].0 = target;
+        }
+    };
     // At small sizes the serifs of a 3 can look like closed loops on
     // the resized raster. An 8 needs a left stroke in both lobes.
-    if winner == '8' && x.len() >= 5 && y.len() >= 10 {
+    if top[0].0 == '8' && x.len() >= 5 && y.len() >= 10 {
         let open = |rows: Span| {
             rows.into_iter().any(|row| {
                 (x.start..x.start + x.len() / 2)
@@ -724,12 +1377,12 @@ fn classify(mask: &GrayImage, x: Span, y: Span) -> (char, f32) {
         let inset = y.len() / 5;
         let mid = y.start + y.len() / 2;
         if open(y.start + inset..mid - 1) && open(mid + 1..y.end - inset) {
-            winner = '3';
+            promote(&mut top, '3');
         }
     }
     // Thin Mincho strokes make 日 and 目 almost identical after resizing.
     // Check the original horizontal strokes, away from the two side bars.
-    if matches!(winner, '日' | '目') && x.len() >= 6 && y.len() >= 10 {
+    if matches!(top[0].0, '日' | '目') && x.len() >= 6 && y.len() >= 10 {
         let mut bars = 0;
         let mut last = false;
         let inner = x.start + x.len() / 4..x.end - x.len() / 4;
@@ -744,13 +1397,13 @@ fn classify(mask: &GrayImage, x: Span, y: Span) -> (char, f32) {
             }
             last = active;
         }
-        winner = match bars {
-            3 => '日',
-            4 => '目',
-            _ => winner,
-        };
+        match bars {
+            3 => promote(&mut top, '日'),
+            4 => promote(&mut top, '目'),
+            _ => {}
+        }
     }
-    (winner, first - second)
+    Prediction { top }
 }
 
 // A limited tie-breaker for visually similar kanji. Count occurrences
@@ -890,6 +1543,145 @@ fn kana_size(cell: &Cell, previous: Option<char>, line: &Span, vertical: bool) -
     ch
 }
 
+fn split_merged_bands(mask: &mut GrayImage, lines: Vec<Span>, vertical: bool) -> Vec<Span> {
+    if lines.len() < 2 {
+        return lines;
+    }
+    let mut lens: Vec<usize> = lines.iter().map(Span::len).collect();
+    lens.sort_unstable();
+    let median_em = if lens.len() == 2 && lens[1] >= 2 * lens[0] && lens[0] >= 8 {
+        lens[0]
+    } else {
+        lens[lens.len() / 2]
+    };
+    if median_em < 8 {
+        return lines;
+    }
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    let along_len = if vertical { h } else { w };
+    let mut result = Vec::with_capacity(lines.len());
+    for band in lines {
+        split_one_band(mask, band, vertical, along_len, median_em, &mut result);
+    }
+    result
+}
+
+fn split_one_band(
+    mask: &mut GrayImage,
+    band: Span,
+    vertical: bool,
+    along_len: usize,
+    median_em: usize,
+    out: &mut Vec<Span>,
+) {
+    if band.len() * 10 < median_em * 18 {
+        out.push(band);
+        return;
+    }
+    let w = mask.width() as usize;
+    let occupied = |mask: &GrayImage, along: usize, across: usize| {
+        let (x, y) = if vertical {
+            (across, along)
+        } else {
+            (along, across)
+        };
+        mask.as_raw()[y * w + x] >= EDGE
+    };
+    let row_counts: Vec<usize> = band
+        .clone()
+        .map(|b| (0..along_len).filter(|&a| occupied(mask, a, b)).count())
+        .collect();
+    let peak = row_counts.iter().copied().max().unwrap_or(0);
+    if peak == 0 {
+        out.push(band);
+        return;
+    }
+    let margin = (median_em * 2 / 3).max(4);
+    if band.len() <= 2 * margin {
+        out.push(band);
+        return;
+    }
+    let valleys: Vec<usize> = (margin..band.len() - margin)
+        .filter(|&i| row_counts[i] * 6 <= peak)
+        .map(|i| band.start + i)
+        .collect();
+    if valleys.is_empty() {
+        out.push(band);
+        return;
+    }
+    let half = (median_em / 2).max(2);
+    let mut bridge = vec![false; along_len];
+    for (a, slot) in bridge.iter_mut().enumerate() {
+        if valleys.iter().any(|&vy| {
+            occupied(mask, a, vy) && {
+                let lo = vy.saturating_sub(half).max(band.start);
+                let hi = (vy + half + 1).min(band.end);
+                let filled = (lo..hi).filter(|&b| occupied(mask, a, b)).count();
+                filled * 4 >= (hi - lo) * 3
+            }
+        }) {
+            *slot = true;
+        }
+    }
+    // Expand bridge horizontally to adjacent columns inside a tall sidebar box.
+    let col_tall = |a: usize| {
+        let mut first = None;
+        let mut last = 0;
+        for b in band.clone() {
+            if occupied(mask, a, b) {
+                first.get_or_insert(b);
+                last = b;
+            }
+        }
+        first.is_some_and(|s| last + 1 - s >= median_em * 3 / 2)
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for a in 0..along_len {
+            if bridge[a] || !col_tall(a) {
+                continue;
+            }
+            if (a > 0 && bridge[a - 1]) || (a + 1 < along_len && bridge[a + 1]) {
+                bridge[a] = true;
+                changed = true;
+            }
+        }
+    }
+    if !bridge.iter().any(|&b| b) {
+        out.push(band);
+        return;
+    }
+    let filtered: Vec<usize> = band
+        .clone()
+        .map(|b| {
+            (0..along_len)
+                .filter(|&a| !bridge[a] && occupied(mask, a, b))
+                .count()
+        })
+        .collect();
+    let sub: Vec<Span> = bands(&filtered)
+        .into_iter()
+        .map(|s| band.start + s.start..band.start + s.end)
+        .collect();
+    if sub.len() >= 2 && sub.iter().all(|s| s.len() >= 5) {
+        for (a, &is_bridge) in bridge.iter().enumerate() {
+            if !is_bridge {
+                continue;
+            }
+            for b in band.clone() {
+                let (x, y) = if vertical { (b, a) } else { (a, b) };
+                mask.as_mut()[y * w + x] = 0;
+            }
+        }
+        for s in sub {
+            split_one_band(mask, s, vertical, along_len, median_em, out);
+        }
+    } else {
+        out.push(band);
+    }
+}
+
 pub fn recognize(
     gray: &GrayImage,
     direction: Direction,
@@ -902,7 +1694,7 @@ pub fn recognize(
     if gray.len() > MAX_PIXELS || w.max(h) > 32768 {
         return Err(LARGE);
     }
-    let mask = foreground(gray)?;
+    let mut mask = foreground(gray)?;
     let (mut rows, mut cols) = (vec![0; h], vec![0; w]);
     for (y, row) in mask.as_raw().chunks_exact(w).enumerate() {
         for (x, &v) in row.iter().enumerate() {
@@ -936,7 +1728,7 @@ pub fn recognize(
         && (rows.len() == 1 || rows.iter().all(|band| band.len() * 4 <= y.len()))
         && y.len() < x.len()
     {
-        let ch = match classify(&mask, x, y).0 {
+        let ch = match classify(&mask, x, y).ch() {
             'ー' => '一',
             'ニ' => '二',
             other => other,
@@ -947,14 +1739,14 @@ pub fn recognize(
         && rows.len().max(cols.len()) <= 3
         && x.len().min(y.len()) * 10 >= side * 7
     {
-        return Ok(Reading::new(vec![classify(&mask, x, y).0], &[]));
+        return Ok(Reading::new(vec![classify(&mask, x, y).ch()], &[]));
     }
     let vertical = match direction {
         Direction::Auto => vertical_layout(&rows, &cols, x.len(), y.len()),
         Direction::Vertical => true,
         Direction::Horizontal => false,
     };
-    let mut lines = if vertical { cols } else { rows };
+    let mut lines = split_merged_bands(&mut mask, if vertical { cols } else { rows }, vertical);
     if vertical {
         lines.reverse()
     }
