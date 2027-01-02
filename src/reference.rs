@@ -285,14 +285,7 @@ pub(crate) fn find(term: &str, reading: &str, meaning: &str) -> Option<Entry> {
     Some(entry)
 }
 
-pub(crate) fn particle_romaji(particle: char) -> Option<&'static str> {
-    match particle {
-        'は' => Some("wa"),
-        'へ' => Some("e"),
-        'を' => Some("o"),
-        _ => None,
-    }
-}
+pub(crate) use crate::romaji::{is_common_particle, particle_romaji};
 
 pub(crate) fn is_decimal_digit(ch: char) -> bool {
     ch.is_ascii_digit() || ('０'..='９').contains(&ch)
@@ -300,13 +293,6 @@ pub(crate) fn is_decimal_digit(ch: char) -> bool {
 
 pub(crate) fn is_polite_thanks_kanji(s: &str) -> bool {
     matches!(s, "有難う御座いました" | "ありがとう御座いました")
-}
-
-pub(crate) fn is_common_particle(s: &str) -> bool {
-    matches!(
-        s,
-        "は" | "が" | "を" | "に" | "へ" | "で" | "と" | "の" | "も" | "か" | "ね" | "よ"
-    )
 }
 
 /// Find readable lexical boundaries using matching written forms and readings.
@@ -327,28 +313,104 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
         ("三日三晩", "みっかみばん") => return "mikka miban".into(),
         ("ばかりか", "ばかりか") => return "bakari ka".into(),
         ("どころか", "どころか") => return "dokoro ka".into(),
+        ("には", "には") => return "ni wa".into(),
+        ("では", "では") => return "de wa".into(),
+        ("とは", "とは") => return "to wa".into(),
+        ("へは", "へは") => return "e wa".into(),
         _ => {}
     }
+
+    let reading = if reading.is_empty() {
+        if !term.is_empty()
+            && term
+                .chars()
+                .all(|c| c.is_kana() || c == 'ー' || c.is_whitespace() || c == '・')
+        {
+            term
+        } else {
+            return String::new();
+        }
+    } else {
+        reading
+    };
 
     let chunks: Vec<_> = reading
         .split(|c: char| c.is_whitespace() || c == '・')
         .filter(|s| !s.is_empty())
         .collect();
-    if chunks.len() != 1 {
+    if chunks.len() > 1 {
+        let term_chunks: Vec<_> = term
+            .split(|c: char| c.is_whitespace() || c == '・')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if term_chunks.len() == chunks.len() {
+            return term_chunks
+                .iter()
+                .zip(chunks.iter())
+                .enumerate()
+                .map(|(i, (&t, &r))| {
+                    if i > 0
+                        && t == r
+                        && t.chars().count() == 1
+                        && let Some(p) = t.chars().next().and_then(particle_romaji)
+                    {
+                        p.to_owned()
+                    } else {
+                        segmented_romaji(t, r)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
         return chunks
             .iter()
-            .map(|s| s.to_romaji())
+            .enumerate()
+            .map(|(i, &chunk)| {
+                if i > 0 && chunk == "を" {
+                    "o".to_owned()
+                } else {
+                    segmented_romaji(chunk, chunk)
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
     }
+
+    let cleaned_term;
+    let term = if term.contains('・') {
+        cleaned_term = term.replace('・', "");
+        cleaned_term.as_str()
+    } else {
+        term
+    };
+
     let count = term.chars().count();
-    if !available() || !(3..=24).contains(&count) || !term.chars().all(|c| c.is_japanese()) {
-        return reading.to_romaji();
+    if !available()
+        || !(2..=48).contains(&count)
+        || !term.chars().all(|c| c.is_japanese() || c == 'ー')
+    {
+        return crate::romaji::kana_to_romaji(reading);
     }
+    let reading_hira = reading.to_hiragana();
     // Polite greetings can mix kanji and kana across the word boundary.
-    if matches!(reading, "ありがとうございます" | "ありがとうございました") {
-        let (thanks, ending) = reading.split_at("ありがとう".len());
-        return format!("{} {}", thanks.to_romaji(), ending.to_romaji());
+    if matches!(
+        reading_hira.as_str(),
+        "ありがとうございます" | "ありがとうございました"
+    ) {
+        let (thanks, ending) = reading_hira.split_at("ありがとう".len());
+        return format!(
+            "{} {}",
+            crate::romaji::kana_to_romaji(thanks),
+            crate::romaji::kana_to_romaji(ending)
+        );
+    }
+    if let Some(stem_term) = term.strip_suffix("でした")
+        && let Some(stem_reading) = reading_hira.strip_suffix("でした")
+        && stem_term.ends_with("ません")
+        && stem_reading.ends_with("ません")
+        && stem_term.len() > "ません".len()
+    {
+        return format!("{} deshita", segmented_romaji(stem_term, stem_reading));
     }
     // A katakana loanword can be part of a longer dictionary headword.
     // Verify both readings before splitting at the change of script.
@@ -356,29 +418,44 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
         && let Some(index) = term.find(|c: char| c.is_katakana())
         && let (base, loan) = term.split_at(index)
         && loan.chars().all(|c| c.is_katakana() || c == 'ー')
-        && let Some(sound) = reading.to_hiragana().strip_suffix(&loan.to_hiragana())
-        && local_matches(base).iter().any(|word| word.reading == sound)
+        && let Some(sound) = reading_hira.strip_suffix(&loan.to_hiragana())
+        && local_matches(base)
+            .iter()
+            .any(|word| word.reading.to_hiragana() == sound)
     {
-        return format!("{} {}", segmented_romaji(base, sound), segmented_romaji(loan, loan));
+        return format!(
+            "{} {}",
+            segmented_romaji(base, sound),
+            segmented_romaji(loan, loan)
+        );
     }
-    if let Some(base) = term.strip_suffix("ウイルス")
-        && !base.is_empty()
-        && let Some(sound) = reading.to_hiragana().strip_suffix("ういるす")
-        && local_matches(base).iter().any(|word| word.reading.to_hiragana() == sound)
+    if term.starts_with(|c: char| c.is_katakana())
+        && let Some(index) = term.find(|c: char| c.is_kanji())
+        && let (base, tail) = term.split_at(index)
+        && base.chars().count() >= 2
+        && base.chars().all(|c| c.is_katakana() || c == 'ー')
+        && let Some(sound_tail) = reading_hira.strip_prefix(&base.to_hiragana())
+        && local_matches(tail)
+            .iter()
+            .any(|word| word.reading.to_hiragana() == sound_tail)
     {
-        return format!("{} uirusu", segmented_romaji(base, sound));
+        return format!(
+            "{} {}",
+            segmented_romaji(base, base),
+            segmented_romaji(tail, sound_tail)
+        );
     }
     for tail in ["ある", "あった", "あります", "ありました"] {
         if let Some(prefix) = term.strip_suffix(&format!("つつ{tail}"))
-            && let Some(sound) = reading.to_hiragana().strip_suffix(&format!("つつ{tail}"))
+            && let Some(sound) = reading_hira.strip_suffix(&format!("つつ{tail}"))
         {
             return if prefix.is_empty() {
-                format!("tsutsu {}", tail.to_romaji())
+                format!("tsutsu {}", crate::romaji::kana_to_romaji(tail))
             } else {
                 format!(
                     "{} tsutsu {}",
                     segmented_romaji(prefix, sound),
-                    tail.to_romaji()
+                    crate::romaji::kana_to_romaji(tail)
                 )
             };
         }
@@ -386,7 +463,7 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
     // These constructions can be linked as one entry even when する is inflected.
     for (kana, kanji, roman) in [("ように", "様に", "you"), ("ことに", "事に", "koto")] {
         if let Some((base, verb)) = term.rsplit_once(kana).or_else(|| term.rsplit_once(kanji))
-            && let Some((sound, ending)) = reading.rsplit_once(kana)
+            && let Some((sound, ending)) = reading_hira.rsplit_once(kana)
             && ending == verb
             && conjugation::forms("する", Class::Suru.bit())
                 .iter()
@@ -396,12 +473,10 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
             if !base.is_empty() {
                 parts.push(segmented_romaji(base, sound));
             }
-            let ending = if verb == "しませんでした" {
-                "shimasen deshita".to_owned()
-            } else {
-                verb.to_romaji()
-            };
-            parts.push(format!("{roman} ni {ending}"));
+            parts.push(format!(
+                "{roman} ni {}",
+                crate::romaji::kana_form_romaji(verb)
+            ));
             return parts.join(" ");
         }
     }
@@ -409,8 +484,10 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
     // written entirely in kana and has no standalone dictionary entry.
     if let Some((object, verb)) = term.split_once('を')
         && !verb.is_empty()
-        && let Some((noun, sound)) = reading.split_once('を')
-        && local_matches(object).iter().any(|word| word.reading == noun)
+        && let Some((noun, sound)) = reading_hira.split_once('を')
+        && local_matches(object)
+            .iter()
+            .any(|word| word.reading.to_hiragana() == noun)
     {
         return format!(
             "{} o {}",
@@ -427,12 +504,12 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
             'に' | 'を' | 'が' | 'は' | 'へ' | 'と' | 'で' | 'の' | 'も'
         )
         && chars.as_str().starts_with(|c: char| c.is_kanji())
-        && let Some(rest) = reading.strip_prefix(particle)
+        && let Some(rest) = reading_hira.strip_prefix(particle)
         && (records::<Entry>(term).iter().any(|entry| {
             entry
                 .forms
                 .iter()
-                .any(|[written, sound]| written == term && sound == reading)
+                .any(|[written, sound]| written == term && sound.to_hiragana() == reading_hira)
                 && entry.senses.iter().any(|sense| {
                     sense
                         .pos
@@ -440,17 +517,23 @@ pub fn segmented_romaji(term: &str, reading: &str) -> String {
                         .any(|pos| matches!(pos.as_str(), "exp" | "prt"))
                 })
         }) || sentence_exact(chars.as_str(), "", "", "").is_some_and(|word| {
-            word.reading == rest && word.pos.iter().any(|pos| pos.starts_with('v'))
+            word.reading.to_hiragana() == rest && word.pos.iter().any(|pos| pos.starts_with('v'))
         }))
     {
         let roman = particle_romaji(particle)
-            .map_or_else(|| particle.to_string().to_romaji(), str::to_owned);
+            .map_or_else(|| crate::romaji::kana_to_romaji(&particle.to_string()), str::to_owned);
         return format!("{roman} {}", segmented_romaji(chars.as_str(), rest));
     }
     let mut segmenter = RomajiSegmenter::default();
     segmenter
-        .split(term, &reading.to_hiragana(), true)
-        .map_or_else(|| reading.to_romaji(), |(_, words)| words.join(" "))
+        .split(term, &reading_hira, true)
+        .map_or_else(
+            || crate::romaji::kana_to_romaji(reading),
+            |(_, mut words)| {
+                words.reverse();
+                words.join(" ")
+            },
+        )
 }
 
 #[derive(Clone)]
@@ -473,9 +556,27 @@ impl<'a> RomajiSegmenter<'a> {
         use wana_kana::IsJapaneseChar;
         let length = term.chars().count();
         let kanji = term.chars().filter(|c| c.is_kanji() || *c == '々').count();
+        let katakana = term
+            .chars()
+            .filter(|c| c.is_katakana() || *c == 'ー')
+            .count();
         if length == 1 && kanji == 0 {
             return vec![];
         }
+        let is_affix_or_func = |p: &String| {
+            matches!(
+                p.as_str(),
+                "pref"
+                    | "suf"
+                    | "n-pref"
+                    | "n-suf"
+                    | "prt"
+                    | "ctr"
+                    | "aux"
+                    | "aux-v"
+                    | "aux-adj"
+            )
+        };
         let mut candidates = Vec::new();
         for entry in records::<Entry>(term) {
             // Rare all-kana homographs are weak evidence of a lexical boundary.
@@ -492,20 +593,11 @@ impl<'a> RomajiSegmenter<'a> {
                     .filter(|sense| {
                         (sense.spellings.is_empty() || sense.spellings.contains(written))
                             && (sense.readings.is_empty() || sense.readings.contains(reading))
-                            && !sense.pos.iter().any(|p| {
-                                matches!(
-                                    p.as_str(),
-                                    "pref"
-                                        | "suf"
-                                        | "n-pref"
-                                        | "n-suf"
-                                        | "prt"
-                                        | "ctr"
-                                        | "aux"
-                                        | "aux-v"
-                                        | "aux-adj"
-                                )
-                            })
+                            && if length == 1 {
+                                !sense.pos.iter().any(is_affix_or_func)
+                            } else {
+                                sense.pos.is_empty() || !sense.pos.iter().all(is_affix_or_func)
+                            }
                     })
                     .map(|sense| {
                         let expression = sense
@@ -526,18 +618,30 @@ impl<'a> RomajiSegmenter<'a> {
                         let compound = if fixed_word {
                             0
                         } else {
-                            kanji.saturating_sub(2) * 4
+                            (kanji.saturating_sub(2) * 4).max(
+                                if (kanji == 0 && katakana >= 7) || (kanji > 0 && katakana >= 2) {
+                                    6
+                                } else {
+                                    0
+                                },
+                            )
                         };
                         5 + usize::from(!entry.common && kanji > 0) * 2
                             + usize::from(length == 1) * 2
+                            + usize::from(!whole && kanji == 0 && length <= 2 && katakana == length)
+                                * 2
                             + if expression { 10 } else { compound }
                     })
                     .min();
                 if let Some(cost) = cost {
+                    let roman = reading
+                        .chars()
+                        .any(|c| c.is_katakana())
+                        .then(|| crate::romaji::kana_to_romaji(reading));
                     candidates.push(RomajiCandidate {
                         reading: reading.to_hiragana(),
                         cost,
-                        roman: None,
+                        roman,
                     });
                 }
             }
@@ -558,7 +662,13 @@ impl<'a> RomajiSegmenter<'a> {
                     reading
                         .strip_prefix(&root)
                         .filter(|tail| !tail.is_empty())
-                        .map(|tail| format!("{} {}", root.to_romaji(), tail.to_romaji()))
+                        .map(|tail| {
+                            format!(
+                                "{} {}",
+                                crate::romaji::kana_to_romaji(&root),
+                                crate::romaji::kana_to_romaji(tail)
+                            )
+                        })
                 } else {
                     None
                 };
@@ -613,7 +723,7 @@ impl<'a> RomajiSegmenter<'a> {
                 candidates.push(RomajiCandidate {
                     reading: prefix.to_owned(),
                     cost: 1,
-                    roman: None,
+                    roman: prefix.chars().next().and_then(particle_romaji).map(str::to_owned),
                 });
             }
             if !first
@@ -621,10 +731,19 @@ impl<'a> RomajiSegmenter<'a> {
                     prefix,
                     "です"
                         | "でした"
+                        | "でしょう"
                         | "ございます"
+                        | "ございました"
+                        | "ございません"
                         | "ください"
                         | "ありません"
+                        | "だった"
                         | "します"
+                        | "しました"
+                        | "しません"
+                        | "した"
+                        | "して"
+                        | "しない"
                         | "する"
                 )
             {
@@ -654,18 +773,10 @@ impl<'a> RomajiSegmenter<'a> {
                 {
                     continue;
                 }
-                let roman = if particle {
-                    prefix
-                        .chars()
-                        .next()
-                        .and_then(particle_romaji)
-                        .map_or_else(|| candidate.reading.to_romaji(), str::to_owned)
-                } else {
-                    candidate
-                        .roman
-                        .unwrap_or_else(|| candidate.reading.to_romaji())
-                };
-                tail.insert(0, roman);
+                let roman = candidate
+                    .roman
+                    .unwrap_or_else(|| crate::romaji::kana_to_romaji(&candidate.reading));
+                tail.push(roman);
                 best = Some((total, tail));
             }
             // No multi-token reading can beat a regular standalone word.
@@ -706,9 +817,46 @@ fn romaji_lexical_spacing() {
             "nihongo o benkyou suru",
         ),
         ("アイス・クリーム", "アイス・クリーム", "aisu kuriimu"),
-        ("私 は 学生", "わたし は がくせい", "watashi ha gakusei"),
+        ("私 は 学生", "わたし は がくせい", "watashi wa gakusei"),
+        ("歯 は 白い", "は は しろい", "ha wa shiroi"),
+        ("には", "には", "ni wa"),
+        ("では", "では", "de wa"),
+        ("気を", "きを", "ki o"),
+        ("ありがとう", "", "arigatou"),
+        ("コロナウイルス", "コロナウイルス", "korona uirusu"),
+        (
+            "新型コロナウイルス",
+            "しんがたコロナウイルス",
+            "shingata korona uirusu",
+        ),
+        ("チョコレート", "チョコレート", "chokoreeto"),
+        ("ノートパソコン", "ノートパソコン", "nooto pasokon"),
+        ("スポーツ大会", "スポーツたいかい", "supootsu taikai"),
+        ("食べませんでした", "たべませんでした", "tabemasen deshita"),
     ] {
         assert_eq!(segmented_romaji(term, reading), expected, "{term}");
+    }
+}
+
+#[test]
+fn romaji_query_variants_resolve_entries() {
+    if !available() {
+        return;
+    }
+    for (query, term) in [
+        ("tōkyō", "東京"),
+        ("ōkii", "大きい"),
+        ("shimbun", "新聞"),
+        ("konnichiwa", "こんにちは"),
+        ("benkyō", "勉強"),
+        ("ki o tsukeru", "気を付ける"),
+        ("kon'ya", "今夜"),
+    ] {
+        assert!(
+            local_matches(query).iter().any(|w| w.term == term),
+            "{query}: {:?}",
+            local_matches(query)
+        );
     }
 }
 
@@ -817,12 +965,14 @@ pub fn local_matches(q: &str) -> Vec<Word> {
             }
         }
     }
-    let kana = if q.is_ascii() {
-        q.to_hiragana()
+    let keys: Vec<String> = if crate::romaji::is_romaji_query(q) {
+        crate::romaji::parse_query_variants(q)
+    } else if !q.chars().any(|c| c.is_ascii_alphabetic()) {
+        vec![q.to_owned()]
     } else {
-        q.to_owned()
+        Vec::new()
     };
-    if !kana.chars().any(|c| c.is_ascii_alphabetic()) {
+    for kana in keys {
         for key in std::iter::once(kana.clone()).chain(
             records::<Vec<String>>(&format!("@{kana}"))
                 .into_iter()

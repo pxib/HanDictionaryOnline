@@ -217,7 +217,6 @@ impl App {
     }
 
     fn copy_word_dialog(&mut self, term: &str, reading: &str) {
-        use wana_kana::ConvertJapanese;
         let kana = if reading.is_empty() { term } else { reading };
         self.copy_selected = [true, false, false, false];
         self.open(Dialog::CopyText {
@@ -228,7 +227,7 @@ impl App {
             pitch: crate::pitch::accent(term, kana)
                 .map(|accent| format!("{kana} [{accent}]"))
                 .unwrap_or_default(),
-            romaji: kana.to_romaji(),
+            romaji: crate::reference::segmented_romaji(term, kana),
         });
     }
 

@@ -113,9 +113,14 @@ impl<'a> Target<'a> {
 }
 
 fn clean_reading(s: &str) -> String {
-    crate::dictionary::normalize(s)
-        .replace(['.', '-', ' ', '・'], "")
-        .to_hiragana()
+    let normalized = crate::dictionary::normalize(s).replace(['.', '-', ' ', '・'], "");
+    if crate::romaji::is_romaji_query(&normalized)
+        && let Some(kana) = crate::romaji::parse_query_primary(&normalized)
+    {
+        kana
+    } else {
+        normalized.to_hiragana()
+    }
 }
 
 pub fn spoken(word: &Word) -> &str {

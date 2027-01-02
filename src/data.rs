@@ -4,7 +4,6 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-use wana_kana::ConvertJapanese;
 
 use crate::conjugation::InflectionAnalysis;
 
@@ -80,7 +79,7 @@ impl Word {
     pub fn matches(&self, q: &str) -> bool {
         self.term.contains(q)
             || self.reading.contains(q)
-            || self.reading.to_romaji().contains(q)
+            || crate::romaji::matches_reading(&self.reading, q)
             || self.meanings.iter().any(|s| s.to_lowercase().contains(q))
     }
     pub fn prioritize_meanings(&mut self, query: &str) {
@@ -88,7 +87,7 @@ impl Word {
         if q.is_empty()
             || self.term.contains(&q)
             || self.reading.contains(&q)
-            || self.reading.to_romaji().contains(&q)
+            || crate::romaji::matches_reading(&self.reading, &q)
         {
             return;
         }
@@ -268,7 +267,12 @@ impl Library {
                 out.push(word);
             }
         }
-        out.sort_by_key(|w| (w.term != q, w.reading != q && w.reading.to_romaji() != q));
+        out.sort_by_cached_key(|w| {
+            (
+                w.term != q,
+                w.reading != q && !crate::romaji::matches_reading_exact(&w.reading, &q),
+            )
+        });
         out.truncate(20);
         out
     }

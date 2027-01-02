@@ -1467,3 +1467,43 @@ fn persisted_overrides_restore_readings_and_romaji() {
     assert_eq!(romaji.matches("itta").count(), 2, "{romaji}");
     assert!(restored.matches_transcript(s, "けんきゅうもいった。がっこうにいった。"));
 }
+
+#[test]
+fn sentence_romaji_regression_cases() {
+    if !crate::reference::available() {
+        return;
+    }
+    for (sentence, expected) in [
+        ("ハリー・ポッター", "harii pottaa"),
+        ("ピーター・パン", "piitaa pan"),
+        ("東京・大阪", "toukyou oosaka"),
+        ("【重要】お知らせ。", "【juuyou】 oshirase."),
+        ("120000", "juu ni man"),
+        ("10000000", "issenman"),
+        ("1000000000000", "itchou"),
+        ("8000000000000", "hatchou"),
+        ("10000000000000", "jutchou"),
+        ("-5", "-5"),
+        ("$100", "$100"),
+        ("42%", "42%"),
+        ("No.5", "No.5"),
+        ("３／４", "３／４"),
+        ("食べませんでした。", "tabemasen deshita."),
+        ("勉強しませんでした。", "benkyou shimasen deshita."),
+        ("来ませんでした。", "kimasen deshita."),
+        ("静かだった。", "shizuka datta."),
+        ("死にそうだ。", "shinisou da."),
+    ] {
+        let actual = sentence_romaji(sentence, &lookup(sentence));
+        assert_eq!(actual, expected, "{sentence}");
+    }
+    for kana_expr in ["をつうじて", "をめぐって"] {
+        let actual = sentence_romaji(kana_expr, &lookup(kana_expr));
+        assert!(
+            actual.starts_with("o "),
+            "{kana_expr}: expected leading 'o ', got {actual:?}"
+        );
+    }
+    let die_want = sentence_romaji("死にたい。", &lookup("死にたい。"));
+    assert!(!die_want.starts_with("shi ni"), "unexpected split: {die_want}");
+}

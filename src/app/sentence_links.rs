@@ -181,22 +181,42 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
     use wana_kana::ConvertJapanese;
     if word.inflection.is_some()
         && word.pos.iter().any(|tag| tag == "adj-na")
-        && let Some(ending @ ("な" | "だ")) = surface.strip_prefix(&word.term)
+        && let Some((base_surface, ending)) = surface
+            .strip_prefix(&word.term)
+            .map(|ending| (word.term.as_str(), ending))
+            .or_else(|| {
+                surface
+                    .strip_prefix(&word.reading)
+                    .map(|ending| (word.reading.as_str(), ending))
+            })
+        && matches!(
+            ending,
+            "な" | "だ"
+                | "で"
+                | "だった"
+                | "です"
+                | "でした"
+                | "でしょう"
+                | "だろう"
+                | "なら"
+                | "じゃない"
+                | "ではない"
+                | "じゃなかった"
+                | "ではなかった"
+        )
         && let Some(base) = reading.strip_suffix(ending)
     {
+        let tail = match ending {
+            "じゃない" => "ja nai".to_owned(),
+            "ではない" => "de wa nai".to_owned(),
+            "じゃなかった" => "ja nakatta".to_owned(),
+            "ではなかった" => "de wa nakatta".to_owned(),
+            other => crate::romaji::kana_to_romaji(other),
+        };
         return format!(
-            "{} {}",
-            crate::reference::segmented_romaji(&word.term, base),
-            ending.to_romaji()
+            "{} {tail}",
+            crate::reference::segmented_romaji(base_surface, base)
         );
-    }
-    // Kana spellings of に就いて, に因って etc. use the same lexical split.
-    if surface == reading
-        && surface.starts_with('に')
-        && word.term.starts_with('に')
-        && word.pos.iter().any(|tag| tag == "exp")
-    {
-        return crate::reference::segmented_romaji(&word.term, reading);
     }
     if word.pos.iter().any(|pos| pos == "prt")
         && let Some(roman) = surface.chars().next().filter(|_| surface.chars().count() == 1).and_then(crate::reference::particle_romaji)
@@ -222,6 +242,16 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
         let inner = sentence_word_romaji(rest, word, sound);
         return format!("{roman} {inner}");
     }
+    // Kana spellings of に就いて, に因って, を通じて etc. use the same lexical split.
+    if word.inflection.is_none()
+        && surface == reading
+        && let Some(first) = surface.chars().next()
+        && matches!(first, 'に' | 'を' | 'と' | 'で' | 'は' | 'へ' | 'が' | 'も')
+        && word.term.starts_with(first)
+        && word.pos.iter().any(|tag| tag == "exp")
+    {
+        return crate::reference::segmented_romaji(&word.term, reading);
+    }
     if word.inflection.is_some() {
         for aux in [
             "いませんでした",
@@ -241,13 +271,21 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
                 let ending = if aux == "いませんでした" {
                     "imasen deshita".into()
                 } else {
-                    aux.to_romaji()
+                    crate::romaji::kana_to_romaji(aux)
                 };
                 return format!(
                     "{} {ending}",
                     sentence_word_romaji(stem, word, base)
                 );
             }
+        }
+        if let Some(stem) = surface.strip_suffix("でした")
+            && let Some(base) = reading.strip_suffix("でした")
+            && stem.ends_with("ません")
+            && base.ends_with("ません")
+            && !stem.is_empty()
+        {
+            return format!("{} deshita", sentence_word_romaji(stem, word, base));
         }
     }
     // The dictionary also lists complete copula/question combinations.
@@ -265,6 +303,8 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
             "ます",
             "ました",
             "ません",
+            "ませんでした",
+            "ましょう",
         ] {
             if let (Some(base), Some(kana)) =
                 (stem.strip_suffix(ending), sound.strip_suffix(ending))
@@ -274,16 +314,17 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
                 if !base.is_empty() {
                     parts.push(crate::reference::segmented_romaji(base, kana));
                 }
-                parts.push(ending.to_romaji());
-                parts.push(particle.to_string().to_romaji());
+                parts.push(crate::romaji::kana_form_romaji(ending));
+                parts.push(crate::romaji::kana_to_romaji(&particle.to_string()));
                 return parts.join(" ");
             }
         }
     }
     // Adverbial forms such as 元気に and 一緒に retain a separate に
     // in romaji even if they are linked as one dictionary entry.
-    if let (Some(base), Some(base_reading)) =
-        (surface.strip_suffix('に'), reading.strip_suffix('に'))
+    if !word.pos.iter().any(|p| p.starts_with('v'))
+        && let (Some(base), Some(base_reading)) =
+            (surface.strip_suffix('に'), reading.strip_suffix('に'))
         && crate::reference::local_matches(base).iter().any(|root| {
             root.term == base
                 && root.reading == base_reading
@@ -301,7 +342,14 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
     if word.inflection.is_some()
         && !word.term.is_empty()
         && word.classes(&word.term) & crate::conjugation::Class::SuruNoun.bit() != 0
-        && let Some(tail) = surface.strip_prefix(&word.term)
+        && let Some((base_surface, tail)) = surface
+            .strip_prefix(&word.term)
+            .map(|tail| (word.term.as_str(), tail))
+            .or_else(|| {
+                surface
+                    .strip_prefix(&word.reading)
+                    .map(|tail| (word.reading.as_str(), tail))
+            })
         && !tail.is_empty()
         && tail != surface
         && let Some(sound_tail) = reading
@@ -311,89 +359,18 @@ fn sentence_word_romaji(surface: &str, word: &Word, reading: &str) -> String {
     {
         return format!(
             "{} {}",
-            crate::reference::segmented_romaji(&word.term, &word.reading),
+            crate::reference::segmented_romaji(base_surface, &word.reading),
             crate::reference::segmented_romaji(tail, sound_tail)
         );
     }
     crate::reference::segmented_romaji(surface, reading)
 }
 
-fn integer_romaji(digits: &str) -> String {
-    let mut parts = Vec::new();
-    for (group, chunk) in digits.as_bytes().rchunks(4).enumerate() {
-        let mut value = String::new();
-        for (place, &digit) in chunk.iter().rev().enumerate().rev() {
-            let number = [
-                "", "ichi", "ni", "san", "yon", "go", "roku", "nana", "hachi", "kyuu",
-            ][(digit - b'0') as usize];
-            if digit != b'0' && !value.is_empty() {
-                value.push(' ');
-            }
-            match (place, digit) {
-                (_, b'0') => continue,
-                (2, b'3') => value.push_str("sanbyaku"),
-                (2, b'6') => value.push_str("roppyaku"),
-                (2, b'8') => value.push_str("happyaku"),
-                (3, b'3') => value.push_str("sanzen"),
-                (3, b'8') => value.push_str("hassen"),
-                _ => {
-                    if place == 0 || digit != b'1' {
-                        value.push_str(number);
-                    }
-                    value.push_str(["", "juu", "hyaku", "sen"][place]);
-                }
-            }
-        }
-        if !value.is_empty() {
-            value.push_str(["", "man", "oku", "chou"][group]);
-            parts.push(value);
-        }
-    }
-    if parts.is_empty() {
-        return "zero".into();
-    }
-    parts.reverse();
-    parts.join(" ")
-}
-
-fn gap_romaji(gap: &str) -> String {
-    use wana_kana::ConvertJapanese;
-    let mut result = String::new();
-    let mut rest = gap;
-    let digit = crate::reference::is_decimal_digit;
-    // Keep decimal fractions, grouped digits, dates and identifiers intact.
-    let attached = |first: Option<char>, second: Option<char>| match first {
-        Some('.' | ',' | '．' | '，' | '-' | ':' | '：' | '/') => second.is_some_and(digit),
-        Some(c) => c.is_ascii_alphabetic() || c == '_',
-        None => false,
-    };
-    while let Some(index) = rest.find(digit) {
-        let (before, tail) = rest.split_at(index);
-        result.push_str(&before.to_romaji());
-        let end = tail.find(|c: char| !digit(c)).unwrap_or(tail.len());
-        let (raw, after) = tail.split_at(end);
-        let digits = dictionary::normalize(raw);
-        let mut left = gap[..gap.len() - tail.len()].chars().rev();
-        let mut right = after.chars();
-        if digits.len() <= 16
-            && (digits.len() == 1 || !digits.starts_with('0'))
-            && !attached(left.next(), left.next())
-            && !attached(right.next(), right.next())
-        {
-            result.push_str(&integer_romaji(&digits));
-        } else {
-            result.push_str(raw);
-        }
-        rest = after;
-    }
-    result.push_str(&rest.to_romaji());
-    result
-}
-
 fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<usize>)> {
     use wana_kana::IsJapaneseChar;
 
     let chars: Vec<_> = sentence.chars().collect();
+    let is_kata = |c: char| c.is_katakana() || c == 'ー';
     // Punctuation and an unlinked name can share a gap. Keep their ranges
     // separate so they get the same spacing as a linked word.
     let gap_parts = |range: Range<usize>, parts: &mut Vec<(String, Range<usize>)>| {
@@ -401,19 +378,23 @@ fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<us
         for i in range.clone() {
             if chars[i] == '・'
                 && i > 0
-                && chars[i - 1].is_katakana()
-                && chars.get(i + 1).is_some_and(|c| c.is_katakana())
+                && ((is_kata(chars[i - 1]) && chars.get(i + 1).is_some_and(|&c| is_kata(c)))
+                    || (chars[i - 1].is_kanji()
+                        && chars.get(i + 1).is_some_and(|c| c.is_kanji())))
             {
                 if start < i {
                     parts.push((
-                        gap_romaji(&chars[start..i].iter().collect::<String>()),
+                        crate::romaji::gap_romaji(&chars[start..i].iter().collect::<String>()),
                         start..i,
                     ));
                 }
                 start = i + 1;
-            } else if matches!(chars[i], '、' | '。' | '！' | '？') {
+            } else if matches!(chars[i], '、' | '。' | '！' | '？')
+                || (matches!(chars[i], ',' | '.' | '!' | '?')
+                    && chars.get(i + 1).is_some_and(|c| c.is_japanese()))
+            {
                 parts.push((
-                    gap_romaji(&chars[start..=i].iter().collect::<String>()),
+                    crate::romaji::gap_romaji(&chars[start..=i].iter().collect::<String>()),
                     start..i + 1,
                 ));
                 start = i + 1;
@@ -421,7 +402,7 @@ fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<us
         }
         if start < range.end {
             let gap: String = chars[start..range.end].iter().collect();
-            parts.push((gap_romaji(&gap), start..range.end));
+            parts.push((crate::romaji::gap_romaji(&gap), start..range.end));
         }
     };
     let mut cursor = 0;
@@ -435,21 +416,13 @@ fn romaji_parts(sentence: &str, words: &[SentenceWord]) -> Vec<(String, Range<us
     parts
 }
 
-fn romaji_needs_space(previous: &str, value: &str) -> bool {
-    previous.ends_with(|c: char| {
-        !c.is_whitespace() && !matches!(c, '(' | '「' | '『' | '（' | '‘' | '“')
-    }) && value.starts_with(|c: char| {
-        c.is_alphanumeric() || matches!(c, '「' | '『' | '(' | '（' | '‘' | '“')
-    })
-}
-
 fn sentence_romaji(sentence: &str, words: &[SentenceWord]) -> String {
     let mut text = String::new();
     for (value, _) in romaji_parts(sentence, words) {
         if value.is_empty() {
             continue;
         }
-        if romaji_needs_space(&text, &value) {
+        if crate::romaji::needs_space(&text, &value) {
             text.push(' ');
         }
         text.push_str(&value);
@@ -471,7 +444,7 @@ fn romaji_job(
         if value.is_empty() {
             continue;
         }
-        if romaji_needs_space(&job.text, &value) {
+        if crate::romaji::needs_space(&job.text, &value) {
             job.append(" ", 0., format.clone());
         }
         let mut style = format.clone();

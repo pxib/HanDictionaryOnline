@@ -17,6 +17,7 @@ mod paint;
 mod pitch;
 mod quiz;
 mod reference;
+mod romaji;
 mod sentences;
 mod style;
 mod tatoeba;

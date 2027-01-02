@@ -79,7 +79,16 @@ pub fn search(query: &str) -> Vec<char> {
     if !chars.is_empty() || query.is_empty() {
         return chars;
     }
-    let kana = query.to_hiragana();
+    let kana_variants = if crate::romaji::is_romaji_query(&query) {
+        let variants = crate::romaji::parse_query_variants(&query);
+        if variants.is_empty() {
+            vec![query.to_hiragana()]
+        } else {
+            variants
+        }
+    } else {
+        vec![query.to_hiragana()]
+    };
     let mut matches = Vec::new();
     for row in INDEX {
         let ch = char::from_u32(u32::from_le_bytes(row[..4].try_into().unwrap())).unwrap();
@@ -88,10 +97,12 @@ pub fn search(query: &str) -> Vec<char> {
             0
         } else if k.readings().any(|s| {
             let reading = crate::dictionary::normalize(s.trim_matches('-'));
-            reading.replace('.', "") == kana
-                || reading
-                    .split_once('.')
-                    .is_some_and(|(stem, _)| stem == kana)
+            kana_variants.iter().any(|kana| {
+                reading.replace('.', "") == *kana
+                    || reading
+                        .split_once('.')
+                        .is_some_and(|(stem, _)| stem == *kana)
+            })
         }) {
             1
         } else if k

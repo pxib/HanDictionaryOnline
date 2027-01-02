@@ -77,8 +77,8 @@ pub(crate) fn normalize(text: &str) -> String {
 }
 
 pub(crate) fn inflection_surface(query: &str) -> String {
-    let query = normalize(&if query.is_ascii() {
-        query.to_hiragana()
+    let query = normalize(&if crate::romaji::is_romaji_query(query) {
+        crate::romaji::parse_query_primary(query).unwrap_or_else(|| query.to_hiragana())
     } else {
         query.to_owned()
     });

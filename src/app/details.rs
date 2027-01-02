@@ -1119,11 +1119,9 @@ impl ConjugationRows {
 }
 
 fn conjugation_search_matches(value: &str, normalized_query: &str) -> bool {
-    use wana_kana::ConvertJapanese;
     normalized_query.is_empty()
         || dictionary::normalize(value).contains(normalized_query)
-        || (normalized_query.is_ascii()
-            && value.to_romaji().to_lowercase().contains(normalized_query))
+        || crate::romaji::matches_reading(value, normalized_query)
 }
 
 struct ConjugationRow {
@@ -1144,14 +1142,14 @@ impl ConjugationRow {
         expansion: Option<&str>,
         variety: Option<Section>,
     ) -> Self {
-        use wana_kana::{ConvertJapanese, IsJapaneseChar};
+        use wana_kana::IsJapaneseChar;
         let mut roman = Vec::new();
         for value in spellings
             .iter()
             .chain(readings)
-            .filter(|value| value.chars().all(|c| c.is_kana() || c.is_whitespace()))
+            .filter(|value| value.chars().all(|c| c.is_kana() || c == 'ー' || c.is_whitespace()))
         {
-            let value = value.to_romaji();
+            let value = crate::romaji::kana_form_romaji(value);
             if !roman.contains(&value) {
                 roman.push(value);
             }
